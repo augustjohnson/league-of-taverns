@@ -44,6 +44,20 @@ import type {
   RunResult,
 } from '@league-of-taverns/engine';
 import { aggregate, auditSeason, runMockSeason, runSeed, summarizeSeason, withWeeks, type MockSeasonResult, type RunSummary, type SeasonInput } from '../season-runner';
+import {
+  ReportContext,
+  aggregateLuck,
+  benchReport,
+  luckReport,
+  luckSeason,
+  titleOdds,
+  type BenchOption,
+  type BenchRow,
+  type LuckAggregate,
+  type LuckRow,
+  type LuckSeason,
+  type TitleOddsPoint,
+} from '../reports';
 import { SeasonSteps, joinOrderForSlot, type Answer, type Decision, type Seat } from '../season-steps';
 import { seasonInputFromData, type PlaygroundData } from './data';
 import {
@@ -120,8 +134,8 @@ function layoutOf(week: number): GraphLayout {
 
 // ── page state ─────────────────────────────────────────────────────────────
 
-type Tab = 'play' | 'standings' | 'weeks' | 'lab' | 'draft' | 'pool' | 'events' | 'batch';
-const TABS: ReadonlyArray<Tab> = ['play', 'standings', 'weeks', 'lab', 'draft', 'pool', 'events', 'batch'];
+type Tab = 'play' | 'standings' | 'reports' | 'weeks' | 'lab' | 'draft' | 'pool' | 'events' | 'batch';
+const TABS: ReadonlyArray<Tab> = ['play', 'standings', 'reports', 'weeks', 'lab', 'draft', 'pool', 'events', 'batch'];
 
 interface Run {
   readonly seed: string;
@@ -148,6 +162,7 @@ const lab = {
   seeded: false,
 };
 const draftUi = { hot: null as string | null };
+const reportsUi = { tavern: '' };
 const poolUi = { filter: '', sort: 'pool' as 'pool' | 'cr' | 'owner' };
 const eventsUi = { type: 'all', text: '', open: new Set<number>() };
 const batchUi = {
@@ -157,6 +172,10 @@ const batchUi = {
   total: 0,
   seed: '',
   summaries: [] as RunSummary[],
+  luck: [] as LuckSeason[],
+  /** Season length for the next batch; `runWeeks` is the one the shown results used. */
+  weeks: config.weeks,
+  runWeeks: config.weeks,
   ms: 0,
   token: 0,
   error: null as string | null,
@@ -397,6 +416,9 @@ function renderTab(): void {
     case 'standings':
       panel.innerHTML = renderStandings(run);
       break;
+    case 'reports':
+      panel.innerHTML = renderReports(run);
+      break;
     case 'weeks':
       panel.innerHTML = renderWeeks(run);
       break;
@@ -469,6 +491,226 @@ function renderStandings(r: Run): string {
     `<div class="scroll"><table><thead><tr><th class="n">#</th><th>tavern</th><th>bot</th><th class="n">W-L-T</th><th class="n">PF</th><th class="n">PA</th><th class="n">weekly</th></tr></thead><tbody>${rows}</tbody></table></div>` +
     `<p class="hint">Ranked by wins, then points for, then points against. Ties in a matchup go to ${config.scoring.tiebreakers.map(esc).join(', then ')}.</p></section>` +
     `<section class="card"><h2>Matchups</h2>${weeks}</section>`
+  );
+}
+
+// ── reports ────────────────────────────────────────────────────────────────
+
+interface Reports {
+  readonly odds: ReadonlyArray<TitleOddsPoint>;
+  readonly luck: ReadonlyArray<LuckRow>;
+  readonly bench: ReadonlyArray<BenchRow>;
+  readonly ms: number;
+}
+/** One report per run object: a playtest makes a new one on every step, a seeded run keeps its own. */
+const reportCache = new WeakMap<Run, Reports>();
+
+function reportsOf(r: Run): Reports {
+  let rep = reportCache.get(r);
+  if (rep === undefined) {
+    const started = performance.now();
+    const ctx = new ReportContext(shown(), seats(), r.result.events, r.result.state);
+    rep = { odds: titleOdds(ctx, { seed: r.seed }), luck: luckReport(ctx), bench: benchReport(ctx), ms: performance.now() - started };
+    reportCache.set(r, rep);
+  }
+  return rep;
+}
+
+/** Each tavern's series colour (`--s1`…`--s8`), fixed by seat order so it never follows rank. */
+function seriesVar(tavern: string): string {
+  const i = seats().findIndex((s) => s.id === tavern);
+  return `var(--s${(i < 0 ? 0 : i % 8) + 1})`;
+}
+
+function swatch(tavern: string): string {
+  return `<i class="swatch" style="background:${seriesVar(tavern)}"></i>`;
+}
+
+const signedFixed = (x: number, digits = 1): string => (Math.abs(x) < 0.5 * 10 ** -digits ? (0).toFixed(digits) : signed(Number(x.toFixed(digits))));
+
+function renderReports(r: Run): string {
+  const rep = reportsOf(r);
+  const { state } = r.result;
+  const played = state.finalizedWeeks.size;
+  return (
+    `<p class="hint">Over ${played === 0 ? 'no finalized weeks yet' : `weeks 1–${played}`} of ${shown().config.weeks}. Computed in ${num(rep.ms.toFixed(0))} ms.</p>` +
+    renderTitleOdds(rep.odds) +
+    renderLuck(rep.luck) +
+    renderBench(rep.bench)
+  );
+}
+
+function renderTitleOdds(odds: ReadonlyArray<TitleOddsPoint>): string {
+  const head = '<h2>Title odds</h2>';
+  if (odds.length === 0) return `<section class="card">${head}<p class="muted">After the draft.</p></section>`;
+  const weeks = shown().config.weeks;
+  const taverns = seats().map((s) => s.id);
+  const last = odds.at(-1)!;
+  const order = [...taverns].sort((a, b) => last.odds.get(b)! - last.odds.get(a)! || taverns.indexOf(a) - taverns.indexOf(b));
+  const label = (k: number): string => (k === 0 ? 'draft' : `W${k}`);
+
+  // Chart: x = after the draft, after each week; y = P(title).
+  const W = 720;
+  const H = 260;
+  const m = { l: 40, r: 150, t: 12, b: 28 };
+  const x = (k: number): number => m.l + ((W - m.l - m.r) * k) / Math.max(1, weeks);
+  const y = (p: number): number => m.t + (H - m.t - m.b) * (1 - p);
+  const grid = [0, 0.25, 0.5, 0.75, 1]
+    .map((p) => `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y(p)}" y2="${y(p)}"/><text class="tick" x="${m.l - 6}" y="${y(p) + 4}" text-anchor="end">${p * 100}%</text>`)
+    .join('');
+  const xTicks = Array.from({ length: weeks + 1 }, (_, k) => `<text class="tick" x="${x(k)}" y="${H - 8}" text-anchor="middle">${label(k)}</text>`).join('');
+  const lines = taverns
+    .map((t) => {
+      const pts = odds.map((p) => `${x(p.afterWeek).toFixed(1)},${y(p.odds.get(t)!).toFixed(1)}`).join(' ');
+      const dots = odds.map((p) => `<circle cx="${x(p.afterWeek).toFixed(1)}" cy="${y(p.odds.get(t)!).toFixed(1)}" r="3.5"/>`).join('');
+      return `<g class="series" style="--c:${seriesVar(t)}"><polyline points="${pts}"/>${dots}</g>`;
+    })
+    .join('');
+  // Direct labels at the latest point, nudged apart so they never overlap.
+  const ends = order.map((t) => ({ t, y: y(last.odds.get(t)!) })).sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) ends[i]!.y = Math.max(ends[i]!.y, ends[i - 1]!.y + 13);
+  for (let i = ends.length - 1; i >= 0; i--) ends[i]!.y = Math.min(ends[i]!.y, i === ends.length - 1 ? H - m.b : ends[i + 1]!.y - 13);
+  const endLabels = ends
+    .map(
+      ({ t, y: ly }) =>
+        `<text class="end" x="${x(last.afterWeek) + 8}" y="${(ly + 4).toFixed(1)}">${esc(clip(tavernName(t), 18))} ${pct(last.odds.get(t)!, 0)}</text>`,
+    )
+    .join('');
+  // Hover: one hit column per point, with every tavern's odds in its tooltip.
+  const colW = (W - m.l - m.r) / Math.max(1, weeks);
+  const hits = odds
+    .map((p) => {
+      const tip = `After ${p.afterWeek === 0 ? 'the draft' : `week ${p.afterWeek}`}\n${[...taverns]
+        .sort((a, b) => p.odds.get(b)! - p.odds.get(a)!)
+        .map((t) => `${tavernName(t)}: ${pct(p.odds.get(t)!)} · ${p.expectedWins.get(t)!.toFixed(2)} W`)
+        .join('\n')}`;
+      return `<rect class="hit" x="${x(p.afterWeek) - colW / 2}" y="${m.t}" width="${colW}" height="${H - m.t - m.b}"><title>${esc(tip)}</title></rect>`;
+    })
+    .join('');
+  const svg = `<div class="scroll"><svg class="odds" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Title odds after the draft and each week">${grid}${xTicks}${lines}${endLabels}${hits}</svg></div>`;
+  const legend = `<div class="legend">${taverns.map((t) => `<span>${swatch(t)}${esc(tavernName(t))}</span>`).join('')}</div>`;
+
+  const cols = odds.map((p) => `<th class="n">${label(p.afterWeek)}</th>`).join('');
+  const rows = order
+    .map((t) => {
+      const cells = odds
+        .map((p, i) => {
+          const v = p.odds.get(t)!;
+          const prev = i === 0 ? null : odds[i - 1]!.odds.get(t)!;
+          const move = prev === null || Math.abs(v - prev) < 0.005 ? '' : ` <span class="small ${v > prev ? 'pass' : 'fail'}">${v > prev ? '▲' : '▼'}</span>`;
+          return `<td class="n" style="background:color-mix(in srgb, var(--brass-soft) ${(100 * v).toFixed(0)}%, transparent)">${pct(v, 0)}${move}</td>`;
+        })
+        .join('');
+      return `<tr><td>${swatch(t)}<b>${esc(tavernName(t))}</b> <span class="tag">${esc(botOf(t))}</span></td>${cells}<td class="n">${last.expectedWins.get(t)!.toFixed(2)}</td></tr>`;
+    })
+    .join('');
+  return (
+    `<section class="card">${head}${legend}${svg}` +
+    `<div class="scroll"><table><thead><tr><th>tavern</th>${cols}<th class="n">exp. wins</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<p class="hint">After the draft and after each week, 2,000 simulated finishes. Played weeks count as played. Each remaining week every tavern fields what its own lineup strategy would pick from its roster at that point (yours: the best projection), and draws its points from that lineup's exact score distribution. Future waivers aren't modeled. Equal points go to the higher projection, else a coin. Champion = most wins, then points for, then points against.</p></section>`
+  );
+}
+
+function renderLuck(luck: ReadonlyArray<LuckRow>): string {
+  const head = '<h2>Luck index</h2>';
+  if (luck.every((l) => l.weeks.length === 0)) return `<section class="card">${head}<p class="muted">After the first week.</p></section>`;
+  const span = Math.max(1, ...luck.map((l) => Math.abs(l.pointsAbove)));
+  const bar = (v: number): string => {
+    const w = (50 * Math.abs(v)) / span;
+    return `<div class="dbar" title="${signedFixed(v)} points vs projection"><i class="${v >= 0 ? 'up' : 'down'}" style="${v >= 0 ? 'left:50%' : `right:50%`};width:${w.toFixed(1)}%"></i></div>`;
+  };
+  const rows = luck
+    .map((l) => {
+      const weekly = l.weeks
+        .map(
+          (w) =>
+            `<span title="Week ${w.week}: ${w.points} vs ${w.projected.toFixed(1)} projected${w.percentile === null ? '' : `, ${pct(w.percentile, 0)} percentile`}${w.pWin === null ? '' : `, ${pct(w.pWin, 0)} to win, ${w.won === 1 ? 'won' : w.won === 0 ? 'lost' : 'tied'}`}" class="${w.points >= w.projected ? 'pass' : 'fail'}">${signedFixed(w.points - w.projected, 0)}</span>`,
+        )
+        .join(' ');
+      const winsAbove = l.wins - l.expectedWins;
+      return (
+        `<tr><td>${swatch(l.tavern)}<b>${esc(tavernName(l.tavern))}</b></td>` +
+        `<td class="n">${signedFixed(l.pointsAbove)}</td><td style="min-width:120px">${bar(l.pointsAbove)}</td>` +
+        `<td class="n">${l.meanPercentile === null ? '–' : pct(l.meanPercentile, 0)}</td>` +
+        `<td class="n">${signedFixed(l.checksAbove, 2)}</td><td class="n">${signedFixed(l.battlesAbove, 2)}</td>` +
+        `<td class="n">${l.wins}</td><td class="n">${l.expectedWins.toFixed(2)}</td><td class="n ${winsAbove > 0.005 ? 'pass' : winsAbove < -0.005 ? 'fail' : ''}">${signedFixed(winsAbove, 2)}</td>` +
+        `<td class="num small">${weekly}</td></tr>`
+      );
+    })
+    .join('');
+  return (
+    `<section class="card">${head}` +
+    `<div class="scroll"><table><thead><tr><th>tavern</th><th class="n">pts vs proj.</th><th></th><th class="n">pctile</th><th class="n">checks ±</th><th class="n">battles ±</th><th class="n">W</th><th class="n">exp. W</th><th class="n">W ±</th><th>by week</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<p class="hint"><b>Pts vs proj.</b> is the luck index: actual points minus the exact projection, summed. <b>Pctile</b> is where each week's score fell in that lineup's own score distribution, averaged (50% = average dice). <b>Checks ±</b> and <b>battles ±</b> are rolls won minus their chances, over the rolls actually made. <b>Exp. W</b> sums each matchup's pre-dice win chance, so <b>W ±</b> also counts who you drew and how they rolled.</p></section>`
+  );
+}
+
+function renderBench(bench: ReadonlyArray<BenchRow>): string {
+  const head = '<h2>Points on the bench</h2>';
+  if (bench.every((b) => b.weeks.length === 0)) return `<section class="card">${head}<p class="muted">After the first week.</p></section>`;
+  const human = play.session !== null ? play.human : '';
+  if (!bench.some((b) => b.tavern === reportsUi.tavern)) reportsUi.tavern = human !== '' ? human : bench[0]!.tavern;
+  const sameDice = bench.every((b) => b.weeks.every((w) => w.sameDice || w.played === null));
+  const rows = bench
+    .map(
+      (b) =>
+        `<tr class="click ${b.tavern === reportsUi.tavern ? 'sel' : ''}" data-action="rep-tavern" data-tavern="${esc(b.tavern)}">` +
+        `<td>${swatch(b.tavern)}<b>${esc(tavernName(b.tavern))}</b> <span class="tag">${esc(botOf(b.tavern))}</span></td>` +
+        `<td class="n">${b.projectedOnBench.toFixed(1)}</td><td class="n">${b.swapOnBench}</td><td class="n">${b.sameDiceOnBench}</td>` +
+        `<td class="n ${b.flippable > 0 ? 'fail' : ''}">${b.flippable}</td></tr>`,
+    )
+    .join('');
+  const sel = bench.find((b) => b.tavern === reportsUi.tavern)!;
+  const ids = (xs: ReadonlyArray<string>): string => xs.map(esc).join(', ');
+  const diff = (o: BenchOption | null, points: number, projected: number, showStarters = true): string => {
+    if (o === null) return '<span class="muted">–</span>';
+    const d = o.points === null ? null : o.points - points;
+    const dp = o.projected - projected;
+    return (
+      `${o.points === null ? '' : `${num(o.points)} <span class="small ${d! > 0 ? 'pass' : 'muted'}">(${signed(d!)})</span>`} ` +
+      `<span class="muted small">proj ${o.projected.toFixed(1)}${Math.abs(dp) >= 0.05 ? ` (${signedFixed(dp)})` : ''}</span>` +
+      (showStarters ? `<div class="small muted">${ids(o.starters)}</div>` : '')
+    );
+  };
+  const detail = sel.weeks
+    .map((w) => {
+      const same = (o: BenchOption | null): boolean => o !== null && w.played !== null && o.starters.every((id) => w.played!.includes(id));
+      const better = (o: BenchOption | null): boolean => o !== null && (o.points === null ? o.projected > w.projected + 0.05 : o.points > w.points);
+      const alt = (o: BenchOption | null): string =>
+        o === null
+          ? '<span class="muted">–</span>'
+          : same(o)
+            ? '<span class="muted">what was played</span>'
+            : !better(o)
+              ? '<span class="muted">none better</span>'
+              : diff(o, w.points, w.projected);
+      const swap =
+        w.bestSwap === null
+          ? '<span class="muted">no legal swap</span>'
+          : !better(w.bestSwap)
+            ? '<span class="muted">none better</span>'
+          : `<span class="fail">−${esc(w.bestSwap.out)}</span> <span class="pass">+${esc(w.bestSwap.in)}</span><div>${diff(w.bestSwap, w.points, w.projected, false)}</div>`;
+      const result =
+        w.won === null
+          ? '<span class="muted">bye</span>'
+          : `${w.won === 1 ? '<span class="pass">W</span>' : w.won === 0 ? '<span class="fail">L</span>' : 'T'} ${num(`${w.points}–${w.opponentPoints}`)}` +
+            (w.flippable ? ' <span class="tag bad" title="With the same dice, a different lineup from this roster would have won">flippable</span>' : '');
+      return (
+        `<tr><td class="n">${w.week}</td>` +
+        `<td class="wrap-ok">${w.played === null ? '<span class="muted">nobody</span>' : ids(w.played)}<div class="small muted">bench: ${w.bench.length === 0 ? '–' : ids(w.bench)}</div></td>` +
+        `<td class="n">${w.points}<div class="small muted">proj ${w.projected.toFixed(1)}</div></td>` +
+        `<td>${swap}</td><td class="wrap-ok">${alt(w.bestSameDice)}</td><td class="wrap-ok">${alt(w.bestProjected && { ...w.bestProjected, points: null })}</td><td>${result}</td></tr>`
+      );
+    })
+    .join('');
+  return (
+    `<section class="card">${head}` +
+    `<div class="scroll"><table><thead><tr><th>tavern</th><th class="n" title="Σ projected points the best projected lineup had over the one played">proj. left</th><th class="n" title="Σ same-dice points the best single swap would have added">best swap</th><th class="n" title="Σ same-dice points the best lineup would have added">hindsight</th><th class="n">flippable</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<h3>${swatch(sel.tavern)}${esc(tavernName(sel.tavern))} by week <span class="muted small">click a tavern above</span></h3>` +
+    `<div class="scroll"><table><thead><tr><th class="n">wk</th><th>played</th><th class="n">pts</th><th>best swap</th><th>best lineup, same dice</th><th>best lineup, projected</th><th>result</th></tr></thead><tbody>${detail}</tbody></table></div>` +
+    `<p class="hint">A benched character never rolled, so there are two lenses. <b>Projected</b> compares exact expected points: what the roster at the lock could have been expected to score, the call you could have made before the dice. <b>Same dice</b> reruns the week's seed: every node of the mission has its own fixed roll, so another party meets the same d20s at the same nodes (it may take a different path and meet other nodes' rolls). That is hindsight with the luck held fixed. <b>Best swap</b> trades one starter for one bench character; <b>flippable</b> marks a loss a different lineup would have won with the same dice.` +
+    (sameDice ? '' : ' Some weeks could not be replayed from their seed, so they show projections only.') +
+    `</p></section>`
   );
 }
 
@@ -967,12 +1209,19 @@ function renderBatch(): string {
       `<p>Titles by seat: ${Object.entries(totals.titlesByTavern)
         .map(([t, n]) => `${esc(tavernName(t))} ${num(n)}`)
         .join(', ')}</p>` +
-      `<p class="hint">${totals.runs} seasons from seed ${esc(b.seed)} in ${(b.ms / 1000).toFixed(2)} s (${(b.ms / totals.runs).toFixed(1)} ms/season). Same as <span class="mono">mock-season -- --runs ${totals.runs} --seed ${esc(b.seed)}</span>.</p>`;
+      `<p class="hint">${totals.runs} seasons of ${b.runWeeks} weeks from seed ${esc(b.seed)} in ${(b.ms / 1000).toFixed(2)} s (${(b.ms / totals.runs).toFixed(1)} ms/season, luck included). ` +
+      (b.runWeeks === config.weeks
+        ? `Same as <span class="mono">mock-season -- --runs ${totals.runs} --seed ${esc(b.seed)}</span>.</p>`
+        : `Stretched from the mock season's ${config.weeks} by repeating its missions, like the Play tab; the CLI has no equivalent.</p>`) +
+      renderBatchLuck(aggregateLuck(b.luck));
   }
   const progress = b.total === 0 ? 0 : (100 * b.done) / b.total;
   return (
     `<section class="card"><div class="row"><h2>Batch</h2><span class="muted small">Many seasons with the CLI's aggregate table</span></div>` +
     `<div class="row"><label class="label" for="batch-n">Seasons</label><input type="number" id="batch-n" min="10" max="200" step="10" value="${b.n}" style="width:6em" data-action="batch-n">` +
+    `<label class="label" for="batch-weeks">Weeks</label><select id="batch-weeks" data-action="batch-weeks">${[3, 6, 9, 12]
+      .map((w) => `<option value="${w}" ${w === b.weeks ? 'selected' : ''}>${w}${w === config.weeks ? ' (mock season)' : ''}</option>`)
+      .join('')}</select>` +
     `<span class="small muted">seeds ${esc(seed)}, ${esc(runSeed(seed, 2))}, …</span>` +
     `<button type="button" class="primary" data-action="batch-run" ${b.running ? 'disabled' : ''}>Run batch</button>` +
     `<button type="button" data-action="batch-cancel" ${b.running ? '' : 'disabled'}>Cancel</button></div>` +
@@ -990,6 +1239,9 @@ function startBatch(): void {
   b.total = n;
   b.done = 0;
   b.summaries = [];
+  b.luck = [];
+  b.runWeeks = b.weeks;
+  const batchInput = withWeeks(input, b.runWeeks);
   b.error = null;
   b.running = true;
   b.ms = 0;
@@ -1000,7 +1252,9 @@ function startBatch(): void {
     const sliceStart = performance.now();
     try {
       while (b.done < b.total && performance.now() - sliceStart < 40) {
-        b.summaries.push(runMockSeason(input, { seed: runSeed(b.seed, b.done + 1) }).summary);
+        const res = runMockSeason(batchInput, { seed: runSeed(b.seed, b.done + 1) });
+        b.summaries.push(res.summary);
+        b.luck.push(luckSeason(res.summary, luckReport(new ReportContext(batchInput, simSeats, res.events, res.state))));
         b.done++;
       }
     } catch (e) {
@@ -1020,6 +1274,43 @@ function startBatch(): void {
     if (b.running) setTimeout(step, 0);
   };
   setTimeout(step, 0);
+}
+
+function renderBatchLuck(l: LuckAggregate): string {
+  if (l.seasons === 0) return '';
+  const par = 1 / Math.max(1, l.taverns);
+  const top = Math.max(par, ...l.titlesByLuckRank, ...l.titlesBySkillRank);
+  const w = (x: number): string => `${((100 * x) / top).toFixed(1)}%`;
+  const ordinal = (r: number): string => `${r}${r === 1 ? 'st' : r === 2 ? 'nd' : r === 3 ? 'rd' : 'th'}`;
+  const bars = l.titlesByLuckRank
+    .map(
+      (luck, i) =>
+        `<div class="bar" title="The ${ordinal(i + 1)} luckiest tavern won ${pct(luck)} of titles; the ${ordinal(i + 1)} strongest by projection won ${pct(l.titlesBySkillRank[i]!)}">` +
+        `<span class="num">${ordinal(i + 1)}</span>` +
+        `<div class="track two"><div class="fill" style="width:${w(luck)}"></div><div class="fill alt" style="width:${w(l.titlesBySkillRank[i]!)}"></div><i class="par" style="left:${w(par)}"></i></div>` +
+        `<span class="num">${pct(luck, 0)} · ${pct(l.titlesBySkillRank[i]!, 0)}</span></div>`,
+    )
+    .join('');
+  const r = (x: number): string => (x < 0 ? `−${Math.abs(x).toFixed(2)}` : x.toFixed(2));
+  const { correlation: c } = l;
+  const botRows = Object.entries(l.byBot)
+    .map(
+      ([bot, b]) =>
+        `<tr><td>${esc(bot)}</td><td class="n">${b.seats}</td><td class="n">${signedFixed(b.pointsAbove)}</td><td class="n">${pct(b.percentile, 0)}</td><td class="n">${signedFixed(b.winsAbove, 2)}</td></tr>`,
+    )
+    .join('');
+  return (
+    `<h3>Luck</h3>` +
+    `<div class="kv"><div><span class="label">champion vs projection</span><span class="v">${signedFixed(l.champion.pointsAbove)} pts</span></div>` +
+    `<div><span class="label">champion's dice</span><span class="v">${pct(l.champion.percentile, 0)} pctile</span></div>` +
+    `<div><span class="label">champion vs exp. wins</span><span class="v">${signedFixed(l.champion.winsAbove, 2)} W</span></div></div>` +
+    `<p class="small">Who won the title, by rank within the season. <span class="legend" style="display:inline-flex"><span><i></i>by luck (points above projection)</span><span><i class="alt"></i>by strength (total projected points)</span><span><i class="par"></i>par ${pct(par, 0)}</span></span></p>` +
+    `<div class="bars luck-ranks">${bars}</div>` +
+    `<p>Across ${num(l.seasons * l.taverns)} tavern-seasons, final wins correlate with strength at r = ${num(r(c.winsVsSkill))} and with luck at r = ${num(r(c.winsVsLuck))} ` +
+    `<span class="muted">(strength vs luck r = ${num(r(c.luckVsSkill))}; near 0 means they don't overlap)</span>.</p>` +
+    `<div class="scroll"><table><thead><tr><th>bot</th><th class="n">seats</th><th class="n">pts vs proj.</th><th class="n">pctile</th><th class="n">W vs exp.</th></tr></thead><tbody>${botRows}</tbody></table></div>` +
+    `<p class="hint">Per tavern-season means. Luck should wash out by manager: pts vs proj. near 0 and pctile near 50% for every bot. W vs exp. should sit near 0 too, since expected wins come from the same exact distributions. A bot that stays lucky over many seasons points to a bias in the projection, not a skill.</p>`
+  );
 }
 
 // ── play ───────────────────────────────────────────────────────────────────
@@ -1737,6 +2028,12 @@ panel.addEventListener('click', (ev) => {
     case 'lab-sample':
       labSample();
       break;
+    case 'rep-tavern':
+      if (tavern !== undefined) {
+        reportsUi.tavern = tavern;
+        renderTab();
+      }
+      break;
     case 'draft-hot':
       if (tavern !== undefined) {
         draftUi.hot = draftUi.hot === tavern ? null : tavern;
@@ -1820,6 +2117,9 @@ panel.addEventListener('change', (ev) => {
       break;
     case 'batch-n':
       batchUi.n = Number(target.value);
+      break;
+    case 'batch-weeks':
+      batchUi.weeks = Number(target.value);
       break;
   }
 });

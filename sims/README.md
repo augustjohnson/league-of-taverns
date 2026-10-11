@@ -17,6 +17,12 @@ league doesn't use.
   (an all-bot `SeasonSteps` stepped to the end), `summarizeSeason` (also
   mid-season), `withWeeks` (a season stretched to n weeks) and `aggregate`. Tests call it directly. It imports nothing from Node, so
   the browser playground bundles it.
+- `src/reports.ts` is the playground's season reports (drafts): `luckReport`
+  (points above projection, score percentile, checks and battles won above
+  their chances, wins above expected), `titleOdds` (Monte Carlo of the rest
+  of the season after the draft and each week) and `benchReport` (points left
+  on the bench, by projection and with the same dice), over a shared
+  `ReportContext`; `luckSeason` and `aggregateLuck` roll luck up over a batch.
 - `src/load.ts` reads a season folder through the scripts loaders
   (`@league-of-taverns/scripts/lib/*`, a workspace dependency).
 - `src/balance-report.ts` aggregates the output (T9.3).
@@ -73,6 +79,20 @@ open. The tabs:
 - **Standings:** W-L-T, points for and against, each tavern's bot and the
   champion; every matchup with actual and projected points, the winner and the
   tiebreak that decided it; waiver outcomes.
+- **Reports** (drafts, `src/reports.ts`): **title odds** after the draft and
+  after each week (2,000 simulated finishes; played weeks count as played,
+  each tavern fields its own strategy's lineup from its current roster and
+  draws points from that lineup's exact distribution; future waivers aren't
+  modeled), as a chart and a table; a **luck index** per tavern (points minus
+  projection, the mean percentile of each week's score in its own
+  distribution, checks and battles won minus their chances, and wins minus
+  each matchup's pre-dice win chance); and **points on the bench** per
+  tavern-week. A benched character never rolled, so the bench has two lenses:
+  *projected* (the best lineup by exact expected points: the call you could
+  have made) and *same dice* (rerun with the week's seed, where every mission
+  node has its own fixed roll: hindsight with the luck held fixed). It shows
+  the best one-for-one swap, the best lineups by each lens, and losses a
+  different lineup would have won with the same dice.
 - **Weeks:** a week's mission as a layered graph; a tavern's locked lineup,
   its path taken and each node's projected reach; the node-by-node roll log.
 - **Lineup lab:** any four characters from the pool or a roster, any captain,
@@ -80,8 +100,13 @@ open. The tabs:
   and the `evTtkBreakdown` per battle, the projection and its score
   distribution; Roll once, and Roll 1,000 against the projection.
 - **Draft board, Pool, Event log** (filterable, pretty JSON, copy the NDJSON
-  to the clipboard) and **Batch** (the CLI's aggregate table for 10–200
-  seasons).
+  to the clipboard) and **Batch**: the CLI's aggregate table for 10–200
+  seasons of 3 to 12 weeks (past the mock season's 3, `withWeeks` repeats its
+  missions, which the CLI can't), plus luck over the batch: the champion's
+  mean luck, the share of titles won by each luck rank and each strength rank
+  (total projected points) against par, how strongly final wins track
+  strength and luck, and each bot's mean luck (it should wash out to about 0
+  and 50%; a bot that stays lucky points to a projection bias).
 - **Play:** a playtest. Name your tavern, pick a draft slot (or random), a
   season length (default 6 weeks, like season-01; past the mock season's 3,
   `withWeeks` repeats its missions in order) and a seed, choose a bot for each
