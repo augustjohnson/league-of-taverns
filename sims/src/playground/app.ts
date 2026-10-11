@@ -6,17 +6,28 @@
  * the page comes from the engine or from `runMockSeason`, the same code the
  * CLI runs, so a seed here gives exactly the CLI's season.
  *
+ * The Play tab seats you in one tavern against five bots (../season-steps.ts):
+ * you draft, set lineups and claim waivers by hand, step the rest one action
+ * at a time, and rewind to any earlier slot. While a playtest is open, every
+ * other tab shows it instead of the seeded run.
+ *
  * Rendering is string templates into a few containers, with event delegation
  * on `data-action` attributes. Pure helpers live in ./view.ts.
  */
+import { BOT_IDS, keepsLineupPossible } from '@league-of-taverns/bots';
+import type { BotId } from '@league-of-taverns/bots';
 import {
   battleOdds,
   checkOdds,
+  draftOrder,
+  draftOrderSeed,
   evTtkBreakdown,
   lineHash,
+  onTheClock,
   projectMission,
   rngFor,
   runMission,
+  snakePickOwner,
   weekResults,
   weekSeed,
   validateLineup,
@@ -32,13 +43,15 @@ import type {
   Projection,
   RunResult,
 } from '@league-of-taverns/engine';
-import { aggregate, runMockSeason, runSeed, type MockSeasonResult, type RunSummary } from '../season-runner';
+import { aggregate, auditSeason, runMockSeason, runSeed, summarizeSeason, withWeeks, type MockSeasonResult, type RunSummary, type SeasonInput } from '../season-runner';
+import { SeasonSteps, joinOrderForSlot, type Answer, type Decision, type Seat } from '../season-steps';
 import { seasonInputFromData, type PlaygroundData } from './data';
 import {
   actorLabel,
   aggregateRows,
   checkLabel,
   decidedBy,
+  describeEntry,
   draftBoard,
   eventSummary,
   formatCr,
@@ -53,6 +66,7 @@ import {
   scoreHistogram,
   seedWords,
   signed,
+  tavernIdFrom,
   topSkills,
   type GraphLayout,
   type SampleResult,
@@ -67,7 +81,6 @@ const input = seasonInputFromData(data);
 const { config } = input;
 const SCALE = config.scoring.pointsScale;
 const BUDGET = config.budget.partyCr;
-const WEEKS = [...input.missions.keys()].sort((a, b) => a - b);
 const poolIds = input.pool.map((p) => p.character.ref.id);
 const crById = new Map(input.pool.map((p) => [p.character.ref.id, p.cr]));
 const crOf = (id: string): CrEighths => {
@@ -75,24 +88,40 @@ const crOf = (id: string): CrEighths => {
   if (cr === undefined) throw new Error(`"${id}" is not pooled`);
   return cr;
 };
-const tavernById = new Map(input.taverns.map((t) => [t.id, t]));
-const tavernName = (id: string): string => tavernById.get(id)?.name ?? id;
-const botOf = (id: string): string => tavernById.get(id)?.bot ?? '?';
-const layouts = new Map<number, GraphLayout>(WEEKS.map((w) => [w, layoutMission(missionOf(w))]));
+const simSeats: ReadonlyArray<Seat> = input.taverns.map((t) => ({ id: t.id, name: t.name, manager: { bot: t.bot } }));
+/** The taverns on show: the playtest's while one is open, else the seeded run's. */
+const seats = (): ReadonlyArray<Seat> => play.session?.seats ?? simSeats;
+const seatOf = (id: string): Seat | undefined => seats().find((t) => t.id === id);
+const tavernName = (id: string): string => seatOf(id)?.name ?? id;
+const botOf = (id: string): string => {
+  const seat = seatOf(id);
+  return seat === undefined ? '?' : 'bot' in seat.manager ? seat.manager.bot : 'you';
+};
+/** The season on show: the playtest's (which may run longer, see `withWeeks`) while one is open, else the loaded one. */
+const shown = (): SeasonInput => play.session?.input ?? input;
+const weekList = (): ReadonlyArray<number> => [...shown().missions.keys()].sort((a, b) => a - b);
+const layouts = new Map<string, GraphLayout>();
 
 function missionOf(week: number): Mission {
-  const m = input.missions.get(week);
+  const m = shown().missions.get(week);
   if (m === undefined) throw new Error(`no mission for week ${week}`);
   return m.mission;
 }
 function environmentOf(week: number): string {
-  return input.schedule.find((s) => s.week === week)?.environment ?? '';
+  return shown().schedule.find((s) => s.week === week)?.environment ?? '';
+}
+/** The graph layout of week `week`'s mission, computed once per mission. */
+function layoutOf(week: number): GraphLayout {
+  const mission = missionOf(week);
+  let layout = layouts.get(mission.id);
+  if (layout === undefined) layouts.set(mission.id, (layout = layoutMission(mission)));
+  return layout;
 }
 
 // ── page state ─────────────────────────────────────────────────────────────
 
-type Tab = 'standings' | 'weeks' | 'lab' | 'draft' | 'pool' | 'events' | 'batch';
-const TABS: ReadonlyArray<Tab> = ['standings', 'weeks', 'lab', 'draft', 'pool', 'events', 'batch'];
+type Tab = 'play' | 'standings' | 'weeks' | 'lab' | 'draft' | 'pool' | 'events' | 'batch';
+const TABS: ReadonlyArray<Tab> = ['play', 'standings', 'weeks', 'lab', 'draft', 'pool', 'events', 'batch'];
 
 interface Run {
   readonly seed: string;
@@ -101,11 +130,14 @@ interface Run {
   readonly sha256: string;
 }
 
+/** The run every tab but Play and Batch shows: the playtest while one is open, else `simRun`. */
 let run: Run | null = null;
+/** The last seeded run, kept while a playtest is open. */
+let simRun: Run | null = null;
 let tab: Tab = 'standings';
-const weeksUi = { week: WEEKS[0] ?? 1, tavern: input.taverns[0]?.id ?? '' };
+const weeksUi = { week: 1, tavern: input.taverns[0]?.id ?? '' };
 const lab = {
-  week: WEEKS[0] ?? 1,
+  week: 1,
   roster: 'pool' as string,
   onlyRoster: false,
   filter: '',
@@ -311,22 +343,29 @@ function renderStatus(error: string | null, ms: number): void {
 }
 
 function doRun(seed: string): void {
+  // The first run fires on a timer after load. If a playtest opened first,
+  // only keep the result for when it closes; the page keeps showing the playtest.
+  const playing = play.session !== null;
   const status = $('status');
-  status.innerHTML = `<span class="chip">Running ${esc(seed)}…</span>`;
+  if (!playing) status.innerHTML = `<span class="chip">Running ${esc(seed)}…</span>`;
   const started = performance.now();
   let error: string | null = null;
   try {
     if (seed.length === 0 || seed.includes('/')) throw new Error('A seed must be non-empty and contain no "/".');
     const result = runMockSeason(input, { seed });
     const ms = performance.now() - started;
-    run = { seed, result, ms, sha256: lineHash(result.ndjson) };
+    simRun = { seed, result, ms, sha256: lineHash(result.ndjson) };
+  } catch (e) {
+    simRun = null;
+    error = e instanceof Error ? e.message : String(e);
+  }
+  if (playing) return;
+  run = simRun;
+  if (run !== null) {
     lab.roll = null;
     lab.sample = null;
     eventsUi.open.clear();
     if (!lab.seeded) seedLab();
-  } catch (e) {
-    run = null;
-    error = e instanceof Error ? e.message : String(e);
   }
   renderStatus(error, performance.now() - started);
   renderTab();
@@ -344,6 +383,10 @@ function setTab(next: Tab): void {
 function renderTab(): void {
   if (tab === 'batch') {
     panel.innerHTML = renderBatch();
+    return;
+  }
+  if (tab === 'play') {
+    panel.innerHTML = renderPlay();
     return;
   }
   if (run === null) {
@@ -382,12 +425,16 @@ function renderStandings(r: Run): string {
     .map(
       (s) =>
         `<tr class="${s.rank === 1 ? 'champ' : ''}"><td class="n">${s.rank}</td><td><b>${esc(tavernName(s.tavern))}</b><div class="muted small">${esc(s.tavern)}</div></td>` +
-        `<td><span class="tag">${esc(s.bot)}</span></td><td class="n">${s.wins}-${s.losses}-${s.ties}</td><td class="n">${s.pointsFor}</td><td class="n">${s.pointsAgainst}</td><td class="n muted">${weekly(s.tavern)}</td></tr>`,
+        `<td><span class="tag">${esc(botOf(s.tavern))}</span></td><td class="n">${s.wins}-${s.losses}-${s.ties}</td><td class="n">${s.pointsFor}</td><td class="n">${s.pointsAgainst}</td><td class="n muted">${weekly(s.tavern)}</td></tr>`,
     )
     .join('');
   const champ = summary.champion;
+  const champLabel = state.phase === 'complete' ? 'Champion' : 'Leader';
   const weeks = summary.weeks
     .map((w) => {
+      if (!state.finalizedWeeks.has(w.week)) {
+        return `<div class="stack"><h3>Week ${w.week} <span class="muted small">${esc(missionOf(w.week).id)} · ${esc(environmentOf(w.week))}</span></h3><p class="muted small">Not played yet.</p></div>`;
+      }
       const results = new Map(weekResults(state, w.week).map((x) => [x.tavern, x]));
       const matchRows = w.matchups
         .map((m) => {
@@ -418,7 +465,7 @@ function renderStandings(r: Run): string {
     })
     .join('');
   return (
-    `<section class="card"><div class="row" style="justify-content:space-between"><h2>Standings</h2><span class="chip brass">Champion: <b>${esc(tavernName(champ.tavern))}</b> <span class="muted">${esc(champ.bot)}</span></span></div>` +
+    `<section class="card"><div class="row" style="justify-content:space-between"><h2>Standings</h2><span class="chip brass">${champLabel}: <b>${esc(tavernName(champ.tavern))}</b> <span class="muted">${esc(botOf(champ.tavern))}</span></span></div>` +
     `<div class="scroll"><table><thead><tr><th class="n">#</th><th>tavern</th><th>bot</th><th class="n">W-L-T</th><th class="n">PF</th><th class="n">PA</th><th class="n">weekly</th></tr></thead><tbody>${rows}</tbody></table></div>` +
     `<p class="hint">Ranked by wins, then points for, then points against. Ties in a matchup go to ${config.scoring.tiebreakers.map(esc).join(', then ')}.</p></section>` +
     `<section class="card"><h2>Matchups</h2>${weeks}</section>`
@@ -452,8 +499,8 @@ function renderWeeks(r: Run): string {
   const mission = missionOf(week);
   const locked = state.lockedLineups.get(week) ?? [];
   const resolved = state.results.get(week);
-  const weekOptions = WEEKS.map((w) => `<option value="${w}" ${w === week ? 'selected' : ''}>Week ${w}: ${esc(missionOf(w).id)}</option>`).join('');
-  const tavernOptions = input.taverns.map((t) => `<option value="${esc(t.id)}" ${t.id === weeksUi.tavern ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+  const weekOptions = weekList().map((w) => `<option value="${w}" ${w === week ? 'selected' : ''}>Week ${w}: ${esc(missionOf(w).id)}</option>`).join('');
+  const tavernOptions = seats().map((t) => `<option value="${esc(t.id)}" ${t.id === weeksUi.tavern ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
 
   const table = locked
     .map(({ tavern, lineup, source }) => {
@@ -499,7 +546,7 @@ function renderWeeks(r: Run): string {
           `<div><span class="label">score</span><span class="v">${res.run.dnf ? 'DNF' : scoreFraction(res.run.score)}</span></div></div>` +
           `<p class="small muted">Dice seed ${num(res.seed)}${seedCheck}</p></div>`) +
       `</div>` +
-      graphSvg(layouts.get(week)!, overlay) +
+      graphSvg(layoutOf(week), overlay) +
       graphLegend(overlay) +
       (res === undefined ? '' : `<h3>Roll log</h3>${rollLog(mission, res.run)}`);
   }
@@ -552,10 +599,10 @@ function labParty(): Party | null {
 }
 
 function renderLab(r: Run): string {
-  const weekOptions = WEEKS.map((w) => `<option value="${w}" ${w === lab.week ? 'selected' : ''}>Week ${w}: ${esc(missionOf(w).id)}</option>`).join('');
+  const weekOptions = weekList().map((w) => `<option value="${w}" ${w === lab.week ? 'selected' : ''}>Week ${w}: ${esc(missionOf(w).id)}</option>`).join('');
   const rosterOptions =
     `<option value="pool" ${lab.roster === 'pool' ? 'selected' : ''}>Whole pool (ownership ignored)</option>` +
-    input.taverns.map((t) => `<option value="${esc(t.id)}" ${t.id === lab.roster ? 'selected' : ''}>${esc(t.name)} (roster at week ${lab.week} lock)</option>`).join('');
+    seats().map((t) => `<option value="${esc(t.id)}" ${t.id === lab.roster ? 'selected' : ''}>${esc(t.name)} (roster at week ${lab.week} lock)</option>`).join('');
   return (
     `<section class="card"><div class="row"><h2>Lineup lab</h2><span class="muted small">Pick any four, mark a captain, and see the engine's odds live.</span></div>` +
     `<div class="row"><label class="label" for="lab-week">Mission</label><select id="lab-week" data-action="lab-week">${weekOptions}</select>` +
@@ -655,7 +702,7 @@ function distributionBars(projection: Projection, sample: SampleResult | null): 
 
 function renderLabAnalysis(r: Run): string {
   const mission = missionOf(lab.week);
-  const layout = layouts.get(lab.week)!;
+  const layout = layoutOf(lab.week);
   const party = labParty();
   if (party === null) {
     return `<section class="card"><p class="muted">Add characters to see odds for ${esc(mission.id)}.</p>${graphSvg(layout)}${graphLegend({})}</section>`;
@@ -904,7 +951,7 @@ function copyNdjson(): void {
 
 function renderBatch(): string {
   const b = batchUi;
-  const seed = run?.seed ?? (($('seed') as HTMLInputElement).value || 'sim-1');
+  const seed = simRun?.seed ?? (($('seed') as HTMLInputElement).value || 'sim-1');
   let results = '';
   if (b.error !== null) results = `<div class="error">${esc(b.error)}</div>`;
   else if (b.summaries.length > 0 && !b.running) {
@@ -939,7 +986,7 @@ function startBatch(): void {
   const b = batchUi;
   const n = Math.max(10, Math.min(200, Math.round(b.n) || 50));
   b.n = n;
-  b.seed = run?.seed ?? ($('seed') as HTMLInputElement).value;
+  b.seed = simRun?.seed ?? ($('seed') as HTMLInputElement).value;
   b.total = n;
   b.done = 0;
   b.summaries = [];
@@ -975,12 +1022,660 @@ function startBatch(): void {
   setTimeout(step, 0);
 }
 
+// ── play ───────────────────────────────────────────────────────────────────
+
+/** The human seat's manager in `tavern.joined`. The engine never checks who an actor is, so any positive id will do. */
+const HUMAN = { githubId: 1, login: 'you' } as const;
+/** Bot seats beside yours: the first five taverns of the season's managers file. */
+const OPPONENTS = Math.min(5, input.taverns.length);
+const BOT_BLURB: Readonly<Record<BotId, string>> = {
+  random: 'drafts at random',
+  'cr-greedy': 'drafts the highest CR left',
+  'skill-coverage': 'drafts to cover the most skills',
+  value: 'drafts the best strength and skills per CR',
+  'projection-off': 'value drafts, max-CR lineups (ignores the mission)',
+};
+
+/** How far a Continue goes. Each one also stops at your next decision, and every one but `end` stops when the draft ends. */
+type Until = 'action' | 'run' | 'session' | 'end';
+
+const play = {
+  session: null as SeasonSteps | null,
+  human: '',
+  autopilot: false,
+  error: null as string | null,
+  confirmQuit: false,
+  setup: {
+    name: 'The Wandering Hearth',
+    slot: 'random',
+    /** Season length. The mock season has 3 missions; longer playtests repeat them in order. */
+    weeks: 6,
+    seed: '',
+    bots: input.taverns.slice(0, OPPONENTS).map((t) => t.bot),
+  },
+  pickUi: { filter: '', sort: 'suggested' as 'suggested' | 'cr' | 'pool' },
+  lineupUi: { key: '', picks: [] as string[], captain: null as string | null },
+  claimsUi: { key: '', list: [] as Array<{ add: string; drop: string | null }>, add: '', drop: '' },
+  suggestion: null as { key: string; answer: Answer } | null,
+  showAll: false,
+};
+
+/** Identifies the session's exact spot, so per-decision UI resets after any step or rewind. */
+function spotKey(s: SeasonSteps): string {
+  return `${s.position}:${s.state.lastHash ?? ''}`;
+}
+
+/** The value bot's answer to the pending decision, computed once per spot. */
+function suggestion(s: SeasonSteps): Answer | null {
+  if (s.pending() === null) return null;
+  const key = spotKey(s);
+  if (play.suggestion?.key !== key) play.suggestion = { key, answer: s.suggest('value') };
+  return play.suggestion.answer;
+}
+
+function startPlay(): void {
+  const st = play.setup;
+  const name = st.name.trim() || 'My Tavern';
+  const opponents = input.taverns.slice(0, OPPONENTS).map((t, i): Seat => ({ id: t.id, name: t.name, manager: { bot: st.bots[i] ?? t.bot } }));
+  const human = tavernIdFrom(name, opponents.map((o) => o.id));
+  // You go last in seat order, so each week the bots' lineups and runs come before yours.
+  const all: Seat[] = [...opponents, { id: human, name, manager: HUMAN }];
+  const slot = st.slot === 'random' ? Math.floor(cryptoRand() * all.length) : Number(st.slot) - 1;
+  const seed = st.seed.trim() || seedWords(cryptoRand);
+  try {
+    const joinOrder = joinOrderForSlot(
+      config,
+      all.map((t) => t.id),
+      human,
+      slot,
+    );
+    play.session = new SeasonSteps(withWeeks(input, st.weeks), all, { seed, joinOrder });
+  } catch (e) {
+    play.error = e instanceof Error ? e.message : String(e);
+    renderTab();
+    return;
+  }
+  st.seed = seed;
+  play.human = human;
+  play.error = null;
+  play.confirmQuit = false;
+  play.showAll = false;
+  weeksUi.tavern = human;
+  lab.roster = human;
+  lab.picks = [];
+  lab.captain = null;
+  lab.roll = null;
+  lab.sample = null;
+  eventsUi.open.clear();
+  afterPlayChange();
+}
+
+function quitPlay(): void {
+  play.session = null;
+  play.error = null;
+  play.confirmQuit = false;
+  run = simRun;
+  weeksUi.tavern = input.taverns[0]?.id ?? '';
+  weeksUi.week = Math.min(weeksUi.week, config.weeks);
+  lab.week = Math.min(lab.week, config.weeks);
+  lab.seeded = false;
+  lab.roster = 'pool';
+  if (run !== null) seedLab();
+  eventsUi.open.clear();
+  ($('run-form') as HTMLFormElement).hidden = false;
+  renderStatus(run === null ? 'No run.' : null, 0);
+  renderTab();
+}
+
+/** Rebuild `run` from the session so every tab shows the playtest, then redraw. */
+function afterPlayChange(): void {
+  const s = play.session;
+  if (s === null) return;
+  const events = [...s.events];
+  const ndjson = s.ndjson;
+  const summary = summarizeSeason(s.seats, s.seed, s.state, events);
+  run = { seed: s.seed, result: { events, ndjson, state: s.state, summary, audit: auditSeason(events, ndjson, s.state) }, ms: 0, sha256: lineHash(ndjson) };
+  renderPlayStatus(s);
+  renderTab();
+}
+
+function renderPlayStatus(s: SeasonSteps): void {
+  ($('run-form') as HTMLFormElement).hidden = true;
+  $('run-error').hidden = true;
+  const audit = run?.result.audit;
+  const ok = audit !== undefined && audit.replayMatches && audit.mismatches.length === 0;
+  $('status').innerHTML =
+    `<span class="chip brass">Playtest: <b>${esc(tavernName(play.human))}</b></span>` +
+    `<span class="chip">seed ${num(s.seed)}</span>` +
+    `<span class="chip">${esc(phaseLabel(s))}</span>` +
+    `<span class="chip">step ${num(s.position)} of ${num(s.slots.length)}</span>` +
+    `<span class="chip">${num(s.events.length)} events</span>` +
+    (ok
+      ? `<span class="chip ok" title="replayLog(ndjson) deep-equals the state built step by step, and verifyResolutions finds no mismatches"><span class="dot"></span>Replay and verify ok</span>`
+      : `<span class="chip fail"><span class="dot"></span>Replay or verify failed</span>`);
+}
+
+function phaseLabel(s: SeasonSteps): string {
+  const slot = s.next;
+  if (slot === null) return 'Season complete';
+  if (slot.kind === 'pick') {
+    const n = s.seats.length;
+    return `Draft · round ${Math.floor(slot.pick / n) + 1} of ${config.draft.rounds} · pick ${slot.pick + 1} of ${config.draft.rounds * n}`;
+  }
+  const stage = { lineup: 'lineups', lock: 'lineup lock', reveal: 'mission reveal', run: 'mission runs', finalize: 'mission runs', claims: 'waiver claims', waivers: 'waivers' }[slot.kind];
+  return `Week ${slot.week} of ${s.input.config.weeks} · ${stage}`;
+}
+
+/** Who or what acts next, in words. */
+function nextLabel(s: SeasonSteps): string {
+  const slot = s.next;
+  if (slot === null) return 'nothing: the season is complete.';
+  const who = (tavern: string): string => (tavern === play.human ? 'you' : `${tavernName(tavern)} (${botOf(tavern)})`);
+  switch (slot.kind) {
+    case 'pick':
+      return `${who(onTheClock(s.state) ?? '?')}, pick #${slot.pick + 1}`;
+    case 'lineup':
+      return `${who(slot.tavern)}, setting a lineup for week ${slot.week}`;
+    case 'lock':
+      return `week ${slot.week} lineups lock`;
+    case 'reveal':
+      return `week ${slot.week} mission (${missionOf(slot.week).id}) is revealed`;
+    case 'run':
+      return `${who(slot.tavern)}, running ${missionOf(slot.week).id}`;
+    case 'finalize':
+      return `week ${slot.week} is finalized`;
+    case 'claims':
+      return `${who(slot.tavern)}, making waiver claims`;
+    case 'waivers':
+      return `week ${slot.week} waivers resolve`;
+  }
+}
+
+/** Is it your move, so Continue can't run (autopilot answers lineups and claims for you)? */
+function waitingOnYou(s: SeasonSteps): Decision | null {
+  const d = s.pending();
+  return d !== null && (!play.autopilot || d.kind === 'pick') ? d : null;
+}
+
+function advance(until: Until): void {
+  const s = play.session;
+  if (s === null) return;
+  play.error = null;
+  try {
+    while (!s.done && waitingOnYou(s) === null) {
+      if (s.pending() !== null) s.answer(s.suggest('value'));
+      else s.step();
+      if (stopsHere(until, s)) break;
+    }
+  } catch (e) {
+    play.error = e instanceof Error ? e.message : String(e);
+  }
+  afterPlayChange();
+}
+
+function stopsHere(until: Until, s: SeasonSteps): boolean {
+  if (until === 'action') return true;
+  const last = s.history.at(-1)!;
+  if (last.slot === null || until === 'end') return false;
+  if (last.slot.kind === 'pick' && s.state.draft.complete) return true;
+  if (until === 'run') return last.slot.kind === 'run' && last.to > last.from;
+  return last.slot.kind === 'finalize';
+}
+
+function answerPlay(answer: Answer): void {
+  const s = play.session;
+  if (s === null) return;
+  try {
+    s.answer(answer);
+    play.error = null;
+  } catch (e) {
+    play.error = e instanceof Error ? e.message : String(e);
+  }
+  afterPlayChange();
+}
+
+function rewindPlay(position: number): void {
+  const s = play.session;
+  if (s === null || position < 0 || position > s.position) return;
+  s.rewind(position);
+  play.error = null;
+  afterPlayChange();
+}
+
+/** The position just before your latest decision, or null if you haven't made one. */
+function beforeMyLast(s: SeasonSteps): number | null {
+  for (let i = s.history.length - 1; i > 0; i--) if (s.history[i]!.human) return i - 1;
+  return null;
+}
+
+function renderPlay(): string {
+  const s = play.session;
+  if (s === null) return renderPlaySetup();
+  const d = s.pending();
+  let decision = '';
+  if (d?.kind === 'pick') decision = renderPickDecision(s, d);
+  else if (d?.kind === 'lineup' && !play.autopilot) decision = renderLineupDecision(s, d);
+  else if (d?.kind === 'claims' && !play.autopilot) decision = renderClaimsDecision(s, d);
+  else if (s.done) decision = renderPlayFinal(s);
+  return renderPlayControls(s) + decision + `<div class="cols">${renderPlayTavern(s)}${renderPlayTimeline(s)}</div>`;
+}
+
+function renderPlaySetup(): string {
+  const st = play.setup;
+  const n = OPPONENTS + 1;
+  const slotOptions = ['random', ...Array.from({ length: n }, (_, i) => String(i + 1))]
+    .map((v) => `<option value="${v}" ${st.slot === v ? 'selected' : ''}>${v === 'random' ? 'Random' : `Slot ${v}${v === '1' ? ' (first)' : v === String(n) ? ' (last)' : ''}`}</option>`)
+    .join('');
+  const rows = input.taverns
+    .slice(0, OPPONENTS)
+    .map((t, i) => {
+      const bot = st.bots[i] ?? t.bot;
+      return (
+        `<tr><td>${esc(t.name)}</td><td><select data-action="play-bot" data-i="${i}" aria-label="Bot for ${esc(t.name)}">` +
+        BOT_IDS.map((b) => `<option value="${b}" ${b === bot ? 'selected' : ''}>${b}</option>`).join('') +
+        `</select></td><td class="small muted">${esc(BOT_BLURB[bot])}</td></tr>`
+      );
+    })
+    .join('');
+  return (
+    `<section class="card"><div class="row"><h2>Start a playtest</h2><span class="muted small">You manage one tavern against ${OPPONENTS} bots in ${esc(config.id)}.</span></div>` +
+    `<p class="hint">You make every pick of the snake draft, set each week's lineup and file waiver claims; the bots and the weekly run do the rest when you press Continue. Nothing is saved: reloading the page forgets the playtest.</p>` +
+    `<div class="row"><label class="label" for="play-name">Your tavern</label><input type="text" id="play-name" data-action="play-name" value="${esc(st.name)}" maxlength="40" style="width:16em">` +
+    `<label class="label" for="play-slot">Draft slot</label><select id="play-slot" data-action="play-slot">${slotOptions}</select>` +
+    `<label class="label" for="play-weeks">Season</label><select id="play-weeks" data-action="play-weeks">${[3, 6, 9, 12]
+      .map((w) => `<option value="${w}" ${st.weeks === w ? 'selected' : ''}>${w} weeks${w === config.weeks ? ' (the mock season)' : w === 6 ? ' (like season-01)' : ''}</option>`)
+      .join('')}</select>` +
+    `<label class="label" for="play-seed">Seed</label><input type="text" id="play-seed" data-action="play-seed" value="${esc(st.seed)}" spellcheck="false" autocomplete="off" style="width:13em;font-family:var(--font-num)">` +
+    `<button type="button" data-action="play-new-seed">New seed</button></div>` +
+    `<h3>Opponents</h3><div class="scroll"><table><thead><tr><th>tavern</th><th>bot</th><th>style</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<p class="hint">The mock season has ${config.weeks} hand-built missions (${weekList()
+      .map((w) => esc(missionOf(w).id))
+      .join(', ')}); a longer season plays them again in that order. Every bot but projection-off sets lineups by the exact projection on the open mission and claims waivers that raise it. The seed drives the bots' randomness and the dice.</p>` +
+    (play.error === null ? '' : `<div class="error">${esc(play.error)}</div>`) +
+    `<div class="row"><button type="button" class="primary" data-action="play-start">Start the draft</button></div></section>`
+  );
+}
+
+function renderPlayControls(s: SeasonSteps): string {
+  const blocked = s.done || waitingOnYou(s) !== null;
+  const dis = blocked ? 'disabled' : '';
+  const mine = beforeMyLast(s);
+  const yourTurn = waitingOnYou(s) !== null;
+  return (
+    `<section class="card play-controls"><div class="row" style="justify-content:space-between"><h2>${esc(tavernName(play.human))}</h2><span class="chip brass">${esc(phaseLabel(s))}</span></div>` +
+    `<p class="${yourTurn ? 'yourturn' : 'small'}">${yourTurn ? '<b>Your turn.</b> ' : ''}Next up: ${esc(nextLabel(s))}</p>` +
+    `<div class="row"><span class="label" style="width:5.5em">Continue</span>` +
+    `<button type="button" class="primary" data-action="play-go" data-until="action" ${dis} title="Run the next slot: one pick, one lineup, one mission run, one tavern's claims...">1 action</button>` +
+    `<button type="button" data-action="play-go" data-until="run" ${dis} title="Until the next tavern finishes its mission run (or the draft ends)">1 tavern session</button>` +
+    `<button type="button" data-action="play-go" data-until="session" ${dis} title="Until the week is final (or the draft ends)">1 session</button>` +
+    `<button type="button" data-action="play-go" data-until="end" ${dis} title="Until the season is over">End of season</button></div>` +
+    `<div class="row"><span class="label" style="width:5.5em">Rewind</span>` +
+    `<button type="button" data-action="play-undo" ${s.position === 0 ? 'disabled' : ''}>Undo 1 action</button>` +
+    `<button type="button" data-action="play-undo-mine" ${mine === null ? 'disabled' : ''}>Undo my last decision</button>` +
+    `<button type="button" data-action="play-restart" ${s.position === 0 ? 'disabled' : ''}>Restart the draft</button>` +
+    `<button type="button" data-action="play-quit">${play.confirmQuit ? 'Click again to quit' : 'Quit playtest'}</button></div>` +
+    `<label class="small"><input type="checkbox" data-action="play-auto" ${play.autopilot ? 'checked' : ''}> Autopilot: the value bot sets my lineups and waiver claims (I still make every pick)</label>` +
+    `<p class="hint">Continue always stops when it is your decision. Bots are deterministic for a seed, so after a rewind they choose the same again unless your changes give them a reason not to. Every other tab shows this playtest until you quit.</p>` +
+    (play.error === null ? '' : `<div class="error">${esc(play.error)}</div>`) +
+    `</section>`
+  );
+}
+
+function movesOf(id: string): string {
+  return Object.entries(input.statsOf(id).speeds)
+    .filter(([k]) => k !== 'walk')
+    .map(([k, v]) => `${k} ${v}`)
+    .join(', ');
+}
+
+function skillsOf(id: string): string {
+  return topSkills(input.statsOf(id))
+    .map((t) => `${esc(t.skill.replaceAll('_', ' '))} ${signed(t.modifier)}`)
+    .join(', ');
+}
+
+/** The draft order as frozen by the first pick, or as it would be if the draft started now. */
+function draftOrderNow(s: SeasonSteps): ReadonlyArray<string> {
+  return s.state.draft.order.length > 0 ? s.state.draft.order : draftOrder([...s.state.taverns.keys()], config, rngFor(draftOrderSeed(config.id), 'order'));
+}
+
+function renderPickDecision(s: SeasonSteps, d: Extract<Decision, { kind: 'pick' }>): string {
+  const n = s.seats.length;
+  const total = config.draft.rounds * n;
+  const sugg = suggestion(s);
+  const suggested = sugg?.kind === 'pick' ? sugg.character : null;
+  const roster = s.state.taverns.get(d.tavern)?.roster ?? [];
+  const order = draftOrderNow(s);
+  const mine = Array.from({ length: total }, (_, p) => p).filter((p) => snakePickOwner(order, p) === d.tavern);
+  const view = s.viewFor(d.tavern, 'ui');
+  return (
+    `<section class="card decision"><div class="row" style="justify-content:space-between"><h2>You're on the clock: pick #${d.pick + 1}</h2>` +
+    `<span class="muted small">round ${Math.floor(d.pick / n) + 1} of ${config.draft.rounds} · your picks ${mine.map((p) => (p === d.pick ? `<b>#${p + 1}</b>` : `#${p + 1}`)).join(' ')}</span></div>` +
+    `<div class="cols"><div class="stack"><span class="label">Your roster (${roster.length} of ${config.roster.size})</span>${rosterList(roster)}</div>` +
+    `<div class="stack"><span class="label">Suggested by the value bot</span>` +
+    (suggested === null
+      ? '<p class="muted">None.</p>'
+      : `<p>${charLabel(suggested)}</p><div class="row"><button type="button" class="primary" data-action="play-pick" data-id="${esc(suggested)}">Draft ${esc(suggested)}</button></div>`) +
+    `<p class="hint">A starting four must fit under B = CR ${formatCr(BUDGET)}. A pick flagged "no legal four" leaves too little cheap talent in the pool for you to field one.</p></div></div>` +
+    `<div class="row"><input type="text" id="play-filter" placeholder="Filter by id, base or skill" value="${esc(play.pickUi.filter)}" data-action="play-filter">` +
+    `<label class="label" for="play-sort">Sort</label><select id="play-sort" data-action="play-sort">` +
+    (['suggested', 'cr', 'pool'] as const)
+      .map((k) => `<option value="${k}" ${play.pickUi.sort === k ? 'selected' : ''}>${k === 'suggested' ? 'suggestion first, then CR' : k === 'cr' ? 'CR, high first' : 'pool order'}</option>`)
+      .join('') +
+    `</select><span class="muted small">${d.available.length} available</span></div>` +
+    `<div id="play-avail" class="scroll" style="max-height:460px;overflow-y:auto">${renderAvailable(d, suggested, view)}</div></section>`
+  );
+}
+
+function renderAvailable(d: Extract<Decision, { kind: 'pick' }>, suggested: string | null, view: ReturnType<SeasonSteps['viewFor']>): string {
+  const q = play.pickUi.filter.trim().toLowerCase();
+  const ids = d.available.filter((id) => {
+    if (q === '') return true;
+    const st = input.statsOf(id);
+    return id.includes(q) || st.base.slug.includes(q) || st.base.typeName.toLowerCase().includes(q) || topSkills(st).some((t) => t.skill.includes(q));
+  });
+  const index = new Map(d.available.map((id, i) => [id, i]));
+  if (play.pickUi.sort !== 'pool') ids.sort((a, b) => (play.pickUi.sort === 'suggested' ? Number(b === suggested) - Number(a === suggested) : 0) || crOf(b) - crOf(a) || index.get(a)! - index.get(b)!);
+  const rows = ids
+    .map((id) => {
+      const st = input.statsOf(id);
+      const keeps = keepsLineupPossible(view, id, d.available);
+      return (
+        `<tr class="${id === suggested ? 'sel' : ''}"><td><button type="button" class="primary small" data-action="play-pick" data-id="${esc(id)}">Draft</button></td>` +
+        `<td><b>${esc(id)}</b>${id === suggested ? ' <span class="tag brass">suggested</span>' : ''}<div class="muted small">${esc(st.base.typeName)}</div></td>` +
+        `<td class="n">${formatCr(crOf(id))}</td><td class="small">${skillsOf(id)}</td><td class="n small">${st.base.ac} / ${st.base.hp}</td>` +
+        `<td class="small muted">${esc(movesOf(id) || '—')}</td><td class="n small">${st.battleBonus === 0 ? '' : signed(st.battleBonus)}</td>` +
+        `<td>${keeps ? '' : '<span class="tag bad" title="After this pick, the cheapest characters likely left for you cannot make a starting four under B">no legal four</span>'}</td></tr>`
+      );
+    })
+    .join('');
+  return `<table><thead><tr><th></th><th>character</th><th class="n">CR</th><th>best skills</th><th class="n">AC / HP</th><th>moves</th><th class="n">battle</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="8" class="muted">No match.</td></tr>'}</tbody></table>`;
+}
+
+function rosterList(ids: ReadonlyArray<string>): string {
+  if (ids.length === 0) return '<p class="muted small">Nobody yet.</p>';
+  return `<ul class="stack" style="list-style:none;margin:0;padding:0;gap:4px">${ids.map((id) => `<li>${charLabel(id)}</li>`).join('')}</ul>`;
+}
+
+function renderLineupDecision(s: SeasonSteps, d: Extract<Decision, { kind: 'lineup' }>): string {
+  const ui = play.lineupUi;
+  const sugg = suggestion(s);
+  const suggested = sugg?.kind === 'lineup' ? sugg.lineup : null;
+  const key = spotKey(s);
+  if (ui.key !== key) {
+    ui.key = key;
+    ui.picks = suggested === null ? [] : [suggested.captain, ...suggested.allies];
+    ui.captain = suggested?.captain ?? null;
+  }
+  const roster = s.state.taverns.get(d.tavern)?.roster ?? [];
+  const mission = missionOf(d.week);
+  const captain = ui.captain !== null && ui.picks.includes(ui.captain) ? ui.captain : (ui.picks[0] ?? null);
+  const allies = ui.picks.filter((p) => p !== captain);
+  const lineup = captain !== null && ui.picks.length === 4 ? ({ captain, allies } as unknown as Lineup) : null;
+  const violations = lineup === null ? [] : validateLineup(lineup, { tavern: d.tavern, characters: roster }, crOf, config);
+  const party = captain === null ? null : partyFrom(captain, allies, input.statsOf);
+  const projection = party === null ? null : projectMission(party, mission, input.baseOf, input.battleModel);
+  const suggestedPoints =
+    suggested === null ? null : projectMission(partyFrom(suggested.captain, suggested.allies, input.statsOf), mission, input.baseOf, input.battleModel).expectedScore * SCALE;
+  const total = ui.picks.reduce((sum, id) => sum + crOf(id), 0);
+  const last = s.state.lockedLineups.get(d.week - 1)?.find((l) => l.tavern === d.tavern)?.lineup ?? null;
+  const rows = roster
+    .map((id) => {
+      const on = ui.picks.includes(id);
+      return (
+        `<tr class="${on ? 'sel' : ''}"><td><input type="checkbox" data-action="play-lu-toggle" data-id="${esc(id)}" ${on ? 'checked' : ''} ${!on && ui.picks.length >= 4 ? 'disabled' : ''} aria-label="Start ${esc(id)}"></td>` +
+        `<td>${id === captain ? '<span class="cap" title="captain">C</span>' : on ? `<button type="button" class="link small" data-action="play-lu-cap" data-id="${esc(id)}">make C</button>` : ''}</td>` +
+        `<td><b>${esc(id)}</b><div class="muted small">${esc(input.statsOf(id).base.typeName)}</div></td><td class="n">${formatCr(crOf(id))}</td><td class="small">${skillsOf(id)}</td>` +
+        `<td class="small muted">${esc(movesOf(id) || '—')}</td></tr>`
+      );
+    })
+    .join('');
+  const status =
+    lineup === null
+      ? `<p class="muted small">Pick four starters (${ui.picks.length} of 4).</p>`
+      : violations.length === 0
+        ? '<p class="okline">Legal lineup</p>'
+        : `<ul class="violations">${violations.map((v) => `<li><span class="mono">${esc(v.code)}</span>: ${esc(v.message)}</li>`).join('')}</ul>`;
+  return (
+    `<section class="card decision"><div class="row" style="justify-content:space-between"><h2>Set your lineup for week ${d.week}</h2><span class="muted small">${esc(mission.id)} · ${esc(environmentOf(d.week))}</span></div>` +
+    `<div class="cols"><div class="stack"><div class="scroll"><table><thead><tr><th>start</th><th>C</th><th>character</th><th class="n">CR</th><th>best skills</th><th>moves</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    `<p class="small">CR total ${num(formatCr(total))} of B = ${num(formatCr(BUDGET))}</p>${crMeter(total)}${status}</div>` +
+    `<div class="stack"><div class="kv"><div><span class="label">expected points</span><span class="v">${projection === null ? '—' : (projection.expectedScore * SCALE).toFixed(1)}</span></div>` +
+    `<div><span class="label">P(DNF)</span><span class="v">${projection === null ? '—' : pct(projection.pDnf)}</span></div>` +
+    `<div><span class="label">value bot's pick</span><span class="v">${suggestedPoints === null ? '—' : suggestedPoints.toFixed(1)}</span></div></div>` +
+    graphSvg(layoutOf(d.week), projection === null ? {} : { reach: projection.reach }) +
+    graphLegend(projection === null ? {} : { reach: projection.reach }) +
+    `</div></div>` +
+    `<div class="row"><button type="button" class="primary" data-action="play-lu-submit" ${lineup !== null && violations.length === 0 ? '' : 'disabled'}>Submit lineup</button>` +
+    `<button type="button" data-action="play-lu-suggest" ${suggested === null ? 'disabled' : ''}>Reset to the value bot's pick</button>` +
+    `<button type="button" data-action="play-lu-none" title="${last === null ? 'The lock fills in the highest-CR legal four from your roster' : "The lock carries last week's lineup over if it is still legal"}">Submit nothing</button></div>` +
+    `<p class="hint">The captain breaks ties on checks, then lineup order. Submitting nothing ${last === null ? 'lets the lock pick your highest-CR legal four' : "carries last week's lineup over"}. Open the Lineup lab tab for per-check odds and battle breakdowns.</p></section>`
+  );
+}
+
+function renderClaimsDecision(s: SeasonSteps, d: Extract<Decision, { kind: 'claims' }>): string {
+  const ui = play.claimsUi;
+  const key = spotKey(s);
+  const roster = s.state.taverns.get(d.tavern)?.roster ?? [];
+  const byCr = [...d.freeAgents].sort((a, b) => crOf(b) - crOf(a));
+  if (ui.key !== key) {
+    ui.key = key;
+    ui.list = [];
+    ui.add = byCr[0] ?? '';
+    ui.drop = roster.at(-1) ?? '';
+  }
+  const sugg = suggestion(s);
+  const suggested = sugg?.kind === 'claims' ? sugg.claims : [];
+  const claimText = (c: { add: string; drop: string | null }): string => `+${esc(c.add)}${c.drop === null ? '' : ` <span class="muted">drop</span> ${esc(c.drop)}`}`;
+  const priority = s.state.waivers.priority.indexOf(d.tavern) + 1;
+  return (
+    `<section class="card decision"><div class="row" style="justify-content:space-between"><h2>Waiver claims after week ${d.week}</h2>` +
+    `<span class="muted small">your waiver priority: ${priority} of ${s.state.waivers.priority.length}</span></div>` +
+    `<div class="cols"><div class="stack"><span class="label">Your claims, in preference order</span>` +
+    (ui.list.length === 0
+      ? '<p class="muted small">None yet.</p>'
+      : `<ol class="stack" style="margin:0;padding-left:1.4em;gap:4px">${ui.list.map((c, i) => `<li>${claimText(c)} <button type="button" class="link small" data-action="play-cl-remove" data-i="${i}">remove</button></li>`).join('')}</ol>`) +
+    `<div class="row"><label class="label" for="play-cl-add">Add</label><select id="play-cl-add" data-action="play-cl-addsel">${byCr
+      .map((id) => `<option value="${esc(id)}" ${id === ui.add ? 'selected' : ''}>${esc(id)} (CR ${formatCr(crOf(id))})</option>`)
+      .join('')}</select>` +
+    `<label class="label" for="play-cl-drop">Drop</label><select id="play-cl-drop" data-action="play-cl-dropsel"><option value="" ${ui.drop === '' ? 'selected' : ''}>nobody</option>${roster
+      .map((id) => `<option value="${esc(id)}" ${id === ui.drop ? 'selected' : ''}>${esc(id)} (CR ${formatCr(crOf(id))})</option>`)
+      .join('')}</select>` +
+    `<button type="button" data-action="play-cl-add" ${ui.add === '' ? 'disabled' : ''}>Add claim</button></div></div>` +
+    `<div class="stack"><span class="label">The value bot would claim</span>` +
+    (suggested.length === 0 ? '<p class="muted small">Nothing.</p>' : `<ol style="margin:0;padding-left:1.4em">${suggested.map((c) => `<li>${claimText(c)}</li>`).join('')}</ol>`) +
+    `<div class="row"><button type="button" data-action="play-cl-suggest" ${suggested.length === 0 ? 'disabled' : ''}>Use these</button></div>` +
+    `<span class="label">Your roster</span>${rosterList(roster)}</div></div>` +
+    `<div class="row"><button type="button" class="primary" data-action="play-cl-submit" ${ui.list.length === 0 ? 'disabled' : ''}>Submit ${ui.list.length} claim${ui.list.length === 1 ? '' : 's'}</button>` +
+    `<button type="button" data-action="play-cl-none">No claims this week</button></div>` +
+    `<p class="hint">Claims resolve by rolling priority: the highest-priority tavern gets its first claim that still works, then drops to the bottom. Rosters hold ${config.roster.size}, so on a full roster a claim needs a drop. Free agents are listed by CR.</p></section>`
+  );
+}
+
+function renderPlayFinal(s: SeasonSteps): string {
+  const standings = run?.result.summary.standings ?? [];
+  const mine = standings.find((r) => r.tavern === play.human);
+  const champ = standings[0];
+  return (
+    `<section class="card decision"><h2>Season complete</h2>` +
+    `<p>${champ === undefined ? '' : `Champion: <b>${esc(tavernName(champ.tavern))}</b>${champ.tavern === play.human ? ' — that is you!' : ` (${esc(botOf(champ.tavern))})`}. `}` +
+    `${mine === undefined ? '' : `You finished <b>#${mine.rank}</b> of ${standings.length} at ${mine.wins}-${mine.losses}-${mine.ties} with ${mine.pointsFor} points.`}</p>` +
+    `<div class="row"><button type="button" class="primary" data-action="play-new">New playtest</button>` +
+    `<button type="button" data-action="play-undo-mine" ${beforeMyLast(s) === null ? 'disabled' : ''}>Undo my last decision</button></div></section>`
+  );
+}
+
+function renderPlayTavern(s: SeasonSteps): string {
+  const summary = run?.result.summary;
+  const roster = s.state.taverns.get(play.human)?.roster ?? [];
+  const rows = (summary?.standings ?? [])
+    .map(
+      (r) =>
+        `<tr class="${r.tavern === play.human ? 'sel' : ''}"><td class="n">${r.rank}</td><td>${esc(tavernName(r.tavern))}</td><td><span class="tag">${esc(botOf(r.tavern))}</span></td>` +
+        `<td class="n">${r.wins}-${r.losses}-${r.ties}</td><td class="n">${r.pointsFor}</td></tr>`,
+    )
+    .join('');
+  const weeks = (summary?.weeks ?? [])
+    .flatMap((w) => {
+      const mine = w.results.find((x) => x.tavern === play.human);
+      if (mine === undefined || !s.state.finalizedWeeks.has(w.week)) return [];
+      const m = w.matchups.find((x) => x.home === play.human || x.away === play.human);
+      const opp = m === undefined ? null : m.home === play.human ? m.away : m.home;
+      const theirs = opp === null ? undefined : w.results.find((x) => x.tavern === opp);
+      const verdict = m === undefined ? '' : m.winner === null ? 'tie' : m.winner === play.human ? '<span class="pass">won</span>' : '<span class="fail">lost</span>';
+      return [
+        `<tr><td>Wk ${w.week}</td><td class="n">${mine.points}</td><td>${opp === null ? '—' : `vs ${esc(tavernName(opp))} (${theirs?.points ?? 0})`}</td><td>${verdict}</td></tr>`,
+      ];
+    })
+    .join('');
+  return (
+    `<section class="card"><h2>Standings</h2><div class="scroll"><table><thead><tr><th class="n">#</th><th>tavern</th><th>manager</th><th class="n">W-L-T</th><th class="n">PF</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+    (weeks === '' ? '' : `<h3>Your weeks</h3><div class="scroll"><table><tbody>${weeks}</tbody></table></div>`) +
+    `<h3>Your roster</h3>${rosterList(roster)}</section>`
+  );
+}
+
+function renderPlayTimeline(s: SeasonSteps): string {
+  const LIMIT = 40;
+  const entries = s.history.map((e, i) => ({ e, i })).reverse();
+  const shown = play.showAll ? entries : entries.slice(0, LIMIT);
+  const rows = shown
+    .map(
+      ({ e, i }) =>
+        `<tr class="${i === s.position ? 'sel' : ''}"><td class="n muted">${i}</td><td class="wrap-ok small">${esc(describeEntry(e, s.events, tavernName))}${e.human ? ' <span class="tag brass">you</span>' : ''}</td>` +
+        `<td>${i === s.position ? '<span class="muted small">now</span>' : `<button type="button" class="link small" data-action="play-rewind" data-pos="${i}">rewind here</button>`}</td></tr>`,
+    )
+    .join('');
+  return (
+    `<section class="card"><div class="row" style="justify-content:space-between"><h2>Timeline</h2><span class="muted small">newest first · rewinding drops everything after</span></div>` +
+    `<div class="scroll" style="max-height:520px;overflow-y:auto"><table><tbody>${rows}</tbody></table></div>` +
+    (entries.length > LIMIT ? `<button type="button" class="link small" data-action="play-show-all">${play.showAll ? 'Show the latest only' : `Show all ${entries.length}`}</button>` : '') +
+    `</section>`
+  );
+}
+
 // ── events wiring ──────────────────────────────────────────────────────────
+
+function playClick(action: string, target: HTMLElement): void {
+  const { id } = target.dataset;
+  const s = play.session;
+  if (action !== 'play-quit') play.confirmQuit = false;
+  switch (action) {
+    case 'play-new-seed':
+      play.setup.seed = seedWords(cryptoRand);
+      renderTab();
+      return;
+    case 'play-start':
+      startPlay();
+      return;
+    case 'play-new':
+      quitPlay();
+      setTab('play');
+      return;
+    case 'play-show-all':
+      play.showAll = !play.showAll;
+      renderTab();
+      return;
+  }
+  if (s === null) return;
+  const d = s.pending();
+  switch (action) {
+    case 'play-go':
+      advance((target.dataset.until ?? 'action') as Until);
+      return;
+    case 'play-undo':
+      rewindPlay(s.position - 1);
+      return;
+    case 'play-undo-mine': {
+      const to = beforeMyLast(s);
+      if (to !== null) rewindPlay(to);
+      return;
+    }
+    case 'play-restart':
+      rewindPlay(0);
+      return;
+    case 'play-rewind':
+      rewindPlay(Number(target.dataset.pos));
+      return;
+    case 'play-quit':
+      if (play.confirmQuit || s.done) quitPlay();
+      else {
+        play.confirmQuit = true;
+        renderTab();
+      }
+      return;
+    case 'play-auto':
+      play.autopilot = (target as HTMLInputElement).checked;
+      renderTab();
+      return;
+    case 'play-pick':
+      if (id !== undefined) answerPlay({ kind: 'pick', character: id });
+      return;
+  }
+  const ui = play.lineupUi;
+  if (d?.kind === 'lineup') {
+    switch (action) {
+      case 'play-lu-toggle':
+        if (id === undefined) return;
+        if (ui.picks.includes(id)) ui.picks = ui.picks.filter((p) => p !== id);
+        else if (ui.picks.length < 4) ui.picks.push(id);
+        if (ui.captain === null || !ui.picks.includes(ui.captain)) ui.captain = ui.picks[0] ?? null;
+        renderTab();
+        return;
+      case 'play-lu-cap':
+        if (id !== undefined) ui.captain = id;
+        renderTab();
+        return;
+      case 'play-lu-suggest':
+        ui.key = '';
+        renderTab();
+        return;
+      case 'play-lu-none':
+        answerPlay({ kind: 'lineup', lineup: null });
+        return;
+      case 'play-lu-submit': {
+        const captain = ui.captain ?? ui.picks[0];
+        if (captain === undefined || ui.picks.length !== 4) return;
+        answerPlay({ kind: 'lineup', lineup: { captain, allies: ui.picks.filter((p) => p !== captain) } as unknown as Lineup });
+        return;
+      }
+    }
+  }
+  const cl = play.claimsUi;
+  if (d?.kind === 'claims') {
+    switch (action) {
+      case 'play-cl-add':
+        if (cl.add !== '') cl.list.push({ add: cl.add, drop: cl.drop === '' ? null : cl.drop });
+        renderTab();
+        return;
+      case 'play-cl-remove':
+        cl.list.splice(Number(target.dataset.i), 1);
+        renderTab();
+        return;
+      case 'play-cl-suggest': {
+        const sugg = suggestion(s);
+        if (sugg?.kind === 'claims') cl.list = sugg.claims.map((c) => ({ add: c.add, drop: c.drop }));
+        renderTab();
+        return;
+      }
+      case 'play-cl-none':
+        answerPlay({ kind: 'claims', claims: [] });
+        return;
+      case 'play-cl-submit':
+        answerPlay({ kind: 'claims', claims: cl.list });
+        return;
+    }
+  }
+}
 
 panel.addEventListener('click', (ev) => {
   const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]');
   if (target === null) return;
   const { action, id, tavern } = target.dataset;
+  if (action?.startsWith('play-') === true) {
+    playClick(action, target);
+    return;
+  }
   switch (action) {
     case 'pick-tavern':
       if (tavern !== undefined) {
@@ -1072,6 +1767,26 @@ panel.addEventListener('click', (ev) => {
 panel.addEventListener('change', (ev) => {
   const target = ev.target as HTMLInputElement | HTMLSelectElement;
   switch (target.dataset.action) {
+    case 'play-slot':
+      play.setup.slot = target.value;
+      break;
+    case 'play-weeks':
+      play.setup.weeks = Number(target.value);
+      break;
+    case 'play-bot':
+      play.setup.bots[Number(target.dataset.i)] = target.value as BotId;
+      renderTab();
+      break;
+    case 'play-sort':
+      play.pickUi.sort = target.value as typeof play.pickUi.sort;
+      renderTab();
+      break;
+    case 'play-cl-addsel':
+      play.claimsUi.add = target.value;
+      break;
+    case 'play-cl-dropsel':
+      play.claimsUi.drop = target.value;
+      break;
     case 'wk-week':
       weeksUi.week = Number(target.value);
       renderTab();
@@ -1112,6 +1827,22 @@ panel.addEventListener('change', (ev) => {
 panel.addEventListener('input', (ev) => {
   const target = ev.target as HTMLInputElement;
   switch (target.dataset.action) {
+    case 'play-name':
+      play.setup.name = target.value;
+      break;
+    case 'play-seed':
+      play.setup.seed = target.value;
+      break;
+    case 'play-filter': {
+      play.pickUi.filter = target.value;
+      const s = play.session;
+      const d = s?.pending();
+      if (s != null && d?.kind === 'pick') {
+        const sugg = suggestion(s);
+        $('play-avail').innerHTML = renderAvailable(d, sugg?.kind === 'pick' ? sugg.character : null, s.viewFor(d.tavern, 'ui'));
+      }
+      break;
+    }
     case 'lab-filter':
       lab.filter = target.value;
       refreshLab({ cands: true });
@@ -1162,6 +1893,7 @@ $('theme').addEventListener('click', () => {
 
 // ── boot ───────────────────────────────────────────────────────────────────
 
+play.setup.seed = seedWords(cryptoRand);
 $('subtitle').innerHTML =
   `Playground · <b>${esc(config.id)}</b> · ${config.weeks} weeks · ${input.taverns.length} bot taverns · ${poolIds.length} pooled · ` +
   `B = CR ${formatCr(BUDGET)} · engine ${esc(input.engineVersion)} · ${esc(input.battleModel.id)}`;

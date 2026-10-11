@@ -1,7 +1,7 @@
 /**
  * Pure view-model helpers for the playground: mission graph layout, score
- * histograms, Monte Carlo sampling, matchup tiebreaks, the draft board, and
- * the small formatters the page uses. No DOM, so tests run them in Node.
+ * histograms, Monte Carlo sampling, matchup tiebreaks, the draft board, the
+ * Play tab's timeline, and the small formatters the page uses. No DOM, so tests run them in Node.
  */
 import { SKILLS, replay, runMission, rngFor } from '@league-of-taverns/engine';
 import type {
@@ -20,6 +20,7 @@ import type {
   WeekResult,
 } from '@league-of-taverns/engine';
 import type { Aggregate } from '../season-runner';
+import type { HistoryEntry } from '../season-steps';
 
 // ── mission graph layout ───────────────────────────────────────────────────
 
@@ -394,4 +395,69 @@ const SEED_NOUNS = ['ale', 'anvil', 'barrel', 'candle', 'flagon', 'goblet', 'hea
 export function seedWords(rand: () => number): string {
   const pick = <T>(list: ReadonlyArray<T>): T => list[Math.floor(rand() * list.length)]!;
   return `${pick(SEED_ADJECTIVES)}-${pick(SEED_NOUNS)}-${Math.floor(rand() * 100)}`;
+}
+
+// ── play ───────────────────────────────────────────────────────────────────
+
+/** A kebab-case tavern id from a display name, not in `taken`: "The Wandering Hearth" → "the-wandering-hearth". */
+export function tavernIdFrom(name: string, taken: ReadonlyArray<string>): string {
+  const base =
+    name
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'my-tavern';
+  let id = base;
+  for (let n = 2; taken.includes(id); n++) id = `${base}-${n}`;
+  return id;
+}
+
+/** One line for a Play-tab timeline entry: what its slot did, from the events it appended. */
+export function describeEntry(entry: HistoryEntry, events: ReadonlyArray<LeagueEvent>, nameOf: (tavern: string) => string): string {
+  const { slot } = entry;
+  if (slot === null) return 'Season set up: pool and taverns';
+  const made = events.slice(entry.from, entry.to);
+  const wk = 'week' in slot ? `Wk ${slot.week} · ` : '';
+  switch (slot.kind) {
+    case 'pick': {
+      const e = made[0];
+      return e?.type === 'draft.pick' ? `Pick #${e.payload.pick + 1}: ${nameOf(e.payload.tavern)} takes ${e.payload.character}` : `Pick #${slot.pick + 1}`;
+    }
+    case 'lineup': {
+      const e = made[0];
+      return e?.type === 'lineup.set'
+        ? `${wk}${nameOf(slot.tavern)} sets C ${e.payload.lineup.captain}, ${e.payload.lineup.allies.join(', ')}`
+        : `${wk}${nameOf(slot.tavern)} submits no lineup`;
+    }
+    case 'lock': {
+      const e = made[0];
+      if (e?.type !== 'lineup.locked') return `${wk}Lineups lock`;
+      const count = new Map<string, number>();
+      for (const l of e.payload.lineups) count.set(l.source, (count.get(l.source) ?? 0) + 1);
+      return `${wk}Lineups lock (${[...count].map(([source, n]) => `${n} ${source}`).join(', ')})`;
+    }
+    case 'reveal': {
+      const e = made[0];
+      return `${wk}Mission revealed${e?.type === 'mission.revealed' ? `: ${e.payload.mission.id}` : ''}`;
+    }
+    case 'run': {
+      const e = made[0];
+      if (e?.type !== 'mission.resolved') return `${wk}${nameOf(slot.tavern)} fields nobody: 0 points`;
+      const p = e.payload;
+      return `${wk}${nameOf(slot.tavern)} scores ${p.points} (projected ${p.projectedPoints.toFixed(1)}, ${p.run.checksPassed}/${p.run.checksAttempted} checks${p.run.dnf ? ', DNF' : ''})`;
+    }
+    case 'finalize':
+      return `${wk}Week final`;
+    case 'claims': {
+      const claims = made.flatMap((e) => (e.type === 'waiver.claimed' ? [`+${e.payload.add}${e.payload.drop === null ? '' : ` -${e.payload.drop}`}`] : []));
+      return claims.length === 0 ? `${wk}${nameOf(slot.tavern)} makes no waiver claims` : `${wk}${nameOf(slot.tavern)} claims ${claims.join('; ')}`;
+    }
+    case 'waivers': {
+      const e = made[0];
+      if (e?.type !== 'waiver.resolved') return `${wk}Waivers resolve`;
+      const won = e.payload.outcomes.filter((o) => o.awarded).length;
+      return `${wk}Waivers resolve: ${won} of ${e.payload.outcomes.length} claims awarded`;
+    }
+  }
 }

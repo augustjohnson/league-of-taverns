@@ -5,11 +5,17 @@ is a consumer of `engine/` and `bots/`. Sims never use rules that the live
 league doesn't use.
 
 - `src/mock-season.ts` plays seasons and writes event logs (the CLI).
-- `src/season-runner.ts` is the season loop as pure functions:
+- `src/season-steps.ts` is the season loop as resumable steps (`SeasonSteps`):
+  a fixed list of slots (each pick; per week each lineup, the lock, the
+  reveal, each run, the finalize; each tavern's waiver claims and the
+  resolution). Bots and the system fill their slots on `step()`; a human
+  seat's slot waits for `answer()`; `rewind(n)` returns to any slot boundary.
+- `src/season-runner.ts` is the season as pure functions:
   `seasonParts` (a loaded season as plain JSON-safe data), `seasonInput`
   (parts → a run-ready `SeasonInput`), `prepareSeason` (both),
   `runMockSeason(input, { seed }) → { events, ndjson, state, summary, audit }`
-  and `aggregate`. Tests call it directly. It imports nothing from Node, so
+  (an all-bot `SeasonSteps` stepped to the end), `summarizeSeason` (also
+  mid-season), `withWeeks` (a season stretched to n weeks) and `aggregate`. Tests call it directly. It imports nothing from Node, so
   the browser playground bundles it.
 - `src/load.ts` reads a season folder through the scripts loaders
   (`@league-of-taverns/scripts/lib/*`, a workspace dependency).
@@ -76,6 +82,19 @@ open. The tabs:
 - **Draft board, Pool, Event log** (filterable, pretty JSON, copy the NDJSON
   to the clipboard) and **Batch** (the CLI's aggregate table for 10–200
   seasons).
+- **Play:** a playtest. Name your tavern, pick a draft slot (or random), a
+  season length (default 6 weeks, like season-01; past the mock season's 3,
+  `withWeeks` repeats its missions in order) and a seed, choose a bot for each
+  of the five other taverns, and play the season by hand: every pick of the snake draft, each week's lineup (with the
+  projection live and the value bot's pick prefilled) and waiver claims.
+  Continue runs **1 action** (one slot), **1 tavern session** (to the next
+  mission run), **1 session** (to the end of the week, or of the draft) or to
+  the **end of season**, always stopping at your next decision; autopilot
+  hands lineups and claims to the value bot. Rewind undoes one action, your
+  last decision, the whole season back to the draft, or any timeline entry.
+  Bots are deterministic for a seed, so a rewind replays them exactly until
+  your choices differ. While a playtest is open every other tab shows it.
+  Nothing is saved; reloading forgets it.
 
 How it is built: `src/build-playground.ts` loads the season with the scripts
 loaders (`loadMockSeasonParts`), serializes it with `serializeSeason`

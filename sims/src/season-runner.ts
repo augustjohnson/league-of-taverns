@@ -8,9 +8,9 @@
  *   per-(statsOf, pool) cache keeps hitting. `prepareSeason` does both. The
  *   browser playground ships parts as JSON and calls `seasonInput` itself.
  * - `runMockSeason` plays one whole season headless with bot managers and
- *   returns the event log, the folded state and a summary. Every event goes
- *   through the engine's `applyEvent` as it is built, so bots obey the real
- *   rules. At the end the log is replayed from its NDJSON (`replayLog`) and
+ *   returns the event log, the folded state and a summary. The loop is
+ *   ./season-steps.ts, where every event goes through the engine's
+ *   `applyEvent` as it is built, so bots obey the real rules. At the end the log is replayed from its NDJSON (`replayLog`) and
  *   audited (`verifyResolutions`), and any disagreement throws.
  *
  * No I/O, no clock, no ambient randomness: the sim seed drives the bots'
@@ -24,54 +24,39 @@
  * but the runner shuffles tavern join order per sim seed, so each seat's draft
  * slot varies across runs.
  */
-import { BOT_IDS, botManager } from '@league-of-taverns/bots';
-import type { BotId, BotManager, PublicView } from '@league-of-taverns/bots';
+import { BOT_IDS } from '@league-of-taverns/bots';
+import type { BotId } from '@league-of-taverns/bots';
 import {
   BATTLE_MODELS,
   TRAITS,
-  applyEvent,
-  carriedLineup,
-  cyrb128,
   effectiveStats,
-  freeAgents,
   headToHeadSchedule,
-  initialState,
   lineHash,
   matchupWinner,
-  onTheClock,
-  projectMission,
   replayLog,
-  resolveWaivers,
   rngFor,
-  runMission,
   seasonStandings,
-  serializeEvent,
   toBaseStats,
   verifyResolutions,
   weekResults,
-  weekSeed,
 } from '@league-of-taverns/engine';
 import type {
-  Actor,
   BaseStats,
   BattleModel,
   CrEighths,
   EffectiveStats,
   EventOf,
-  EventType,
   LeagueEvent,
   LeagueState,
-  Lineup,
   Mission,
   Open5eMonster,
-  Party,
   PayloadByType,
   PooledCharacter,
   ResolutionMismatch,
   SeasonConfig,
-  WaiverClaim,
 } from '@league-of-taverns/engine';
 import { deepEqual } from './deep-equal';
+import { SeasonSteps, type Seat } from './season-steps';
 
 // ── input ──────────────────────────────────────────────────────────────────
 
@@ -237,6 +222,37 @@ export function seasonInput(parts: SeasonParts): SeasonInput {
   };
 }
 
+/**
+ * `input` stretched (or cut) to `weeks` weeks, for playtests longer than a
+ * hand-built season. Week w takes the schedule entry and mission of base week
+ * ((w - 1) mod the base length) + 1, so a 3-mission season repeats its
+ * missions in order. The trade deadline scales with the season (two thirds of
+ * the way, like season-01's week 4 of 6), and `configSha256` becomes the
+ * hash of the derived config's canonical JSON, since no config file has its
+ * text. Returns `input` itself when the length already matches.
+ */
+export function withWeeks(input: SeasonInput, weeks: number): SeasonInput {
+  if (!Number.isInteger(weeks) || weeks < 1) throw new Error(`weeks must be a positive integer, got ${weeks}`);
+  if (weeks === input.config.weeks) return input;
+  const base = [...input.schedule].sort((a, b) => a.week - b.week);
+  if (base.length === 0) throw new Error('withWeeks: the season has no schedule');
+  const baseOfWeek = (week: number): ScheduleEntry => base[(week - 1) % base.length]!;
+  const schedule = Array.from({ length: weeks }, (_, i) => ({ ...baseOfWeek(i + 1), week: i + 1 }));
+  const missions = new Map(
+    schedule.map((entry) => {
+      const mission = input.missions.get(baseOfWeek(entry.week).week);
+      if (mission === undefined) throw new Error(`withWeeks: no mission for week ${baseOfWeek(entry.week).week}`);
+      return [entry.week, mission] as const;
+    }),
+  );
+  const config: SeasonConfig = {
+    ...input.config,
+    weeks,
+    trades: { ...input.config.trades, deadlineWeek: input.config.trades.deadlineWeek === null ? null : Math.max(1, Math.round((weeks * 2) / 3)) },
+  };
+  return { ...input, config, configSha256: lineHash(canonicalJson(config)), schedule, missions };
+}
+
 /** `seasonInput(seasonParts(...))`: build a `SeasonInput` from a loaded season. See both. */
 export function prepareSeason(
   loaded: SeasonSource,
@@ -281,9 +297,12 @@ export interface RunOptions {
   readonly seed: string;
 }
 
+/** Who manages a tavern in a summary: its bot strategy, or `human`. */
+export type ManagerLabel = BotId | 'human';
+
 export interface TavernResult {
   readonly tavern: string;
-  readonly bot: BotId;
+  readonly bot: ManagerLabel;
   readonly source: 'submitted' | 'carried' | 'fallback' | 'none';
   /** Captain first. Null when the tavern played nobody. */
   readonly starters: ReadonlyArray<string> | null;
@@ -324,20 +343,20 @@ export interface RunSummary {
   readonly seed: string;
   readonly season: string;
   readonly events: number;
-  readonly champion: { readonly tavern: string; readonly bot: BotId };
-  readonly taverns: ReadonlyArray<{ readonly tavern: string; readonly name: string; readonly bot: BotId }>;
-  /** Final standings, best first (`seasonStandings`). */
+  readonly champion: { readonly tavern: string; readonly bot: ManagerLabel };
+  readonly taverns: ReadonlyArray<{ readonly tavern: string; readonly name: string; readonly bot: ManagerLabel }>;
+  /** Standings, best first (`seasonStandings`): final once the season is complete. */
   readonly standings: ReadonlyArray<{
     readonly rank: number;
     readonly tavern: string;
-    readonly bot: BotId;
+    readonly bot: ManagerLabel;
     readonly wins: number;
     readonly losses: number;
     readonly ties: number;
     readonly pointsFor: number;
     readonly pointsAgainst: number;
   }>;
-  readonly draft: ReadonlyArray<{ readonly pick: number; readonly tavern: string; readonly bot: BotId; readonly character: string }>;
+  readonly draft: ReadonlyArray<{ readonly pick: number; readonly tavern: string; readonly bot: ManagerLabel; readonly character: string }>;
   readonly weeks: ReadonlyArray<WeekSummary>;
 }
 
@@ -367,232 +386,39 @@ export function auditSeason(events: ReadonlyArray<LeagueEvent>, ndjson: string, 
 
 // ── the season loop ────────────────────────────────────────────────────────
 
-const SECOND = 1000;
-const MINUTE = 60 * SECOND;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-const WEEK = 7 * DAY;
-/** Thursday 2027-01-07 00:00 UTC. Seasons start on a Thursday 0–519 weeks after it, picked by the seed. */
-const EPOCH = Date.UTC(2027, 0, 7);
-
-/** Stamps envelopes, chains `prev`, folds every event through `applyEvent`, and keeps `lastHash` as `replayLog` does. */
-class LogBuilder {
-  readonly events: LeagueEvent[] = [];
-  readonly lines: string[] = [];
-  state: LeagueState = initialState();
-
-  constructor(private readonly season: string) {}
-
-  append<T extends EventType>(type: T, payload: EventOf<T>['payload'], actor: Actor, atMs: number): EventOf<T> {
-    const prev = this.lines.length === 0 ? null : lineHash(this.lines.at(-1)!);
-    const event = { v: 1, seq: this.state.lastSeq + 1, type, season: this.season, at: iso(atMs), actor, prev, payload } as unknown as EventOf<T>;
-    const next = applyEvent(this.state, event);
-    const line = serializeEvent(event);
-    this.state = { ...next, lastHash: lineHash(line) };
-    this.events.push(event);
-    this.lines.push(line);
-    return event;
-  }
-
-  get ndjson(): string {
-    return `${this.lines.join('\n')}\n`;
-  }
-}
-
-/** ISO-8601 UTC to the second, e.g. `2027-01-07T18:00:00Z`. Arithmetic only: never reads the clock. */
-function iso(ms: number): string {
-  return `${new Date(ms).toISOString().slice(0, 19)}Z`;
-}
-
 /**
  * Play one season: `season.created` → `character.pooled` × pool →
  * `tavern.joined` × taverns → the whole snake draft → for each week
  * `lineup.set` × bots, `lineup.locked`, `mission.revealed`,
  * `mission.resolved` × taverns with a lineup, `week.finalized`, and (before
- * the last week) `waiver.claimed` × claims and `waiver.resolved`.
+ * the last week) `waiver.claimed` × claims and `waiver.resolved`. The loop
+ * itself is ./season-steps.ts, stepped here to the end.
  *
  * Throws if the engine rejects any event (a bot or runner bug, never
  * swallowed), if the NDJSON does not replay to the built state, or if
  * `verifyResolutions` finds a mismatch.
  */
 export function runMockSeason(input: SeasonInput, options: RunOptions): MockSeasonResult {
-  const { config } = input;
   const simSeed = options.seed;
   if (simSeed.length === 0 || simSeed.includes('/')) throw new Error(`sim seed must be non-empty with no "/", got ${JSON.stringify(simSeed)}`);
-  const season = config.id;
-  const log = new LogBuilder(season);
-  const start = EPOCH + (cyrb128(`${simSeed}::start`)[0] % 520) * WEEK;
-  const weekStart = (week: number): number => start + (week - 1) * WEEK;
-
-  const setupActor: Actor =
-    input.commissioner === null ? { kind: 'system', workflow: 'mock-season' } : { kind: 'commissioner', ...input.commissioner };
-  const system = (workflow: string): Actor => ({ kind: 'system', workflow });
-  const bots = new Map<string, { id: BotId; manager: BotManager; actor: Actor }>(
-    input.taverns.map((t) => [t.id, { id: t.bot, manager: botManager(t.bot), actor: { kind: 'bot', strategy: t.bot } }]),
-  );
-  const botOf = (tavern: string): { id: BotId; manager: BotManager; actor: Actor } => {
-    const bot = bots.get(tavern);
-    if (bot === undefined) throw new Error(`no bot for tavern "${tavern}"`);
-    return bot;
-  };
-  const missionFor = (week: number): Mission | null => input.missions.get(week)?.mission ?? null;
-  const viewFor = (tavern: string, decision: string): PublicView => ({
-    state: log.state,
-    tavern,
-    statsOf: input.statsOf,
-    schedule: input.schedule,
-    missionFor,
-    baseOf: input.baseOf,
-    battleModel: input.battleModel,
-    rng: rngFor(simSeed, `bot:${tavern}:${decision}`),
-  });
-
-  // 1–3. Preseason: the season, the pool, the taverns.
-  const preseason = start - 14 * DAY + 9 * HOUR;
-  let k = 0;
-  log.append(
-    'season.created',
-    { config, configSha256: input.configSha256, engineVersion: input.engineVersion, schedule: input.schedule },
-    setupActor,
-    preseason + k++ * SECOND,
-  );
-  for (const { character, cr } of input.pool) {
-    log.append(
-      'character.pooled',
-      { character: character.ref.id, base: character.ref.base, cr, modifiers: character.modifiers },
-      setupActor,
-      preseason + k++ * SECOND,
-    );
-  }
   // Join order feeds the seeded draft-order shuffle, which is keyed by season
   // only. Shuffling join order per sim seed varies each seat's draft slot
   // across runs, so per-bot results aren't confounded with a fixed slot.
-  const joinOrder = [...input.taverns];
+  const joinOrder = input.taverns.map((t) => t.id);
   const joinRng = rngFor(simSeed, 'join-order');
   for (let i = joinOrder.length - 1; i > 0; i--) {
     const j = Math.floor(joinRng() * (i + 1));
     [joinOrder[i], joinOrder[j]] = [joinOrder[j]!, joinOrder[i]!];
   }
-  for (const tavern of joinOrder) {
-    log.append('tavern.joined', { tavern: tavern.id, name: tavern.name, manager: { bot: tavern.bot } }, setupActor, preseason + k++ * SECOND);
-  }
+  const seats = input.taverns.map((t): Seat => ({ id: t.id, name: t.name, manager: { bot: t.bot } }));
+  const season = new SeasonSteps(input, seats, { seed: simSeed, joinOrder });
+  while (!season.done) season.step();
 
-  // 4. The draft, one pick an hour.
-  const draftStart = start - 10 * DAY + 18 * HOUR;
-  while (!log.state.draft.complete) {
-    const tavern = onTheClock(log.state);
-    if (tavern === null) throw new Error(`draft stalled at pick ${log.state.draft.picks}: nobody is on the clock`);
-    const pick = log.state.draft.picks;
-    const bot = botOf(tavern);
-    const character = bot.manager.draft.pick(viewFor(tavern, `draft:${pick}`), freeAgents(log.state));
-    log.append('draft.pick', { pick, tavern, character, auto: false }, bot.actor, draftStart + pick * HOUR);
-  }
-
-  // 5. The weeks.
-  const crOf = (id: string): CrEighths => {
-    const entry = log.state.pool.get(id);
-    if (entry === undefined) throw new Error(`"${id}" is not pooled`);
-    return entry.cr;
-  };
-  const waiverLog = new Map<number, WeekSummary['waivers']>();
-  for (let week = 1; week <= config.weeks; week++) {
-    const base = weekStart(week);
-    const scheduled = input.missions.get(week);
-    if (scheduled === undefined) throw new Error(`no mission for week ${week}`);
-
-    // Lineups, then the lock.
-    input.taverns.forEach(({ id: tavern }, i) => {
-      const bot = botOf(tavern);
-      const lineup = bot.manager.lineup.lineup(viewFor(tavern, `lineup:${week}`), week);
-      if (lineup !== null) log.append('lineup.set', { tavern, week, lineup }, bot.actor, base + 17 * HOUR + i * MINUTE);
-    });
-    const submitted = log.state.pendingLineups.get(week);
-    const previous = log.state.lockedLineups.get(week - 1);
-    const lineups = input.taverns.map(({ id: tavern }): PayloadByType['lineup.locked']['lineups'][number] => {
-      const own = submitted?.get(tavern);
-      if (own !== undefined) return { tavern, lineup: own, source: 'submitted' };
-      const last = previous?.find((entry) => entry.tavern === tavern)?.lineup ?? null;
-      const roster = { tavern, characters: log.state.taverns.get(tavern)?.roster ?? [] };
-      const lineup = carriedLineup(last, roster, crOf, config);
-      if (lineup === null) return { tavern, lineup: null, source: 'none' };
-      return { tavern, lineup, source: lineup === last ? 'carried' : 'fallback' };
-    });
-    log.append('lineup.locked', { week, lineups }, system('lineup-lock'), base + 18 * HOUR);
-
-    // Reveal, run, finalize.
-    const run = base + 18 * HOUR + 15 * MINUTE;
-    let r = 0;
-    const { mission, sha256 } = scheduled;
-    log.append('mission.revealed', { week, mission, sha256, salt: null }, system('weekly-run'), run + r++ * SECOND);
-    for (const { tavern, lineup } of lineups) {
-      if (lineup === null) continue;
-      const party = partyOf(lineup, input.statsOf);
-      const seed = weekSeed({ season, week, tavern, salt: simSeed });
-      const result = runMission(party, mission, (node) => rngFor(seed, `roll:${node}`), input.baseOf, input.battleModel);
-      const projection = projectMission(party, mission, input.baseOf, input.battleModel);
-      log.append(
-        'mission.resolved',
-        {
-          week,
-          tavern,
-          mission: mission.id,
-          seed,
-          engineVersion: input.engineVersion,
-          battleModel: input.battleModel.id,
-          lineup,
-          run: result,
-          projected: { expectedScore: projection.expectedScore, pDnf: projection.pDnf },
-          points: Math.round(result.score * config.scoring.pointsScale),
-          // Exact expected points (docs/rules.md §7), unrounded like the projection itself.
-          projectedPoints: projection.expectedScore * config.scoring.pointsScale,
-        },
-        system('weekly-run'),
-        run + r++ * SECOND,
-      );
-    }
-    log.append('week.finalized', { week }, system('weekly-run'), run + r * SECOND);
-
-    // Waivers between weeks: every bot's claims, then one resolution.
-    if (week < config.weeks) {
-      // Claim ids by seq (resolveWaivers orders a tavern's claims by seq) and back.
-      const claimAt = new Map<number, string>();
-      const seqOf = new Map<string, number>();
-      let c = 0;
-      for (const { id: tavern } of input.taverns) {
-        const bot = botOf(tavern);
-        const claims = bot.manager.waivers.claims(viewFor(tavern, `waivers:${week}`), freeAgents(log.state));
-        claims.forEach(({ add, drop }, i) => {
-          const claim = `w${week}-${tavern}-${i + 1}`;
-          const event = log.append('waiver.claimed', { claim, tavern, add, drop }, bot.actor, base + 20 * HOUR + c++ * SECOND);
-          claimAt.set(event.seq, claim);
-          seqOf.set(claim, event.seq);
-        });
-      }
-      const pending: WaiverClaim[] = log.state.waivers.pending.map((p) => {
-        const seq = seqOf.get(p.claim);
-        if (seq === undefined) throw new Error(`pending claim "${p.claim}" was not made this week`);
-        return { tavern: p.tavern, add: p.add, drop: p.drop, seq };
-      });
-      const rosters = [...log.state.taverns.values()].map((t) => ({ tavern: t.id, characters: t.roster }));
-      const resolved = resolveWaivers(pending, log.state.waivers.priority, rosters, new Set(freeAgents(log.state)), config);
-      const outcomes = resolved.awards.map(({ claim, awarded, reason }) => ({ claim: claimAt.get(claim.seq)!, awarded, reason }));
-      const claimed = new Map(log.state.waivers.pending.map((p) => [p.claim, p]));
-      log.append('waiver.resolved', { week, outcomes, priorityAfter: resolved.priority }, system('waivers'), base + DAY + 12 * HOUR);
-      waiverLog.set(
-        week,
-        outcomes.map((o) => {
-          const p = claimed.get(o.claim)!;
-          return { claim: o.claim, tavern: p.tavern, add: p.add, drop: p.drop, awarded: o.awarded, reason: o.reason };
-        }),
-      );
-    }
-  }
-
-  if (log.state.phase !== 'complete') throw new Error(`season ended in phase "${log.state.phase}", expected "complete"`);
+  const { state, events, ndjson } = season;
+  if (state.phase !== 'complete') throw new Error(`season ended in phase "${state.phase}", expected "complete"`);
 
   // Replay and audit: the log alone must rebuild the same state.
-  const ndjson = log.ndjson;
-  const audit = auditSeason(log.events, ndjson, log.state);
+  const audit = auditSeason(events, ndjson, state);
   if (!audit.replayMatches) throw new Error(`seed ${simSeed}: replayLog(ndjson) differs from the state built event by event`);
   const { mismatches } = audit;
   if (mismatches.length > 0) {
@@ -602,25 +428,25 @@ export function runMockSeason(input: SeasonInput, options: RunOptions): MockSeas
     );
   }
 
-  return { events: log.events, ndjson, state: log.state, summary: summarize(input, simSeed, log.state, log.events, waiverLog), audit };
-}
-
-function partyOf(lineup: Lineup, statsOf: (id: string) => EffectiveStats): Party {
-  return { captain: lineup.captain, members: [lineup.captain, ...lineup.allies].map(statsOf) };
+  return { events, ndjson, state, summary: summarizeSeason(seats, simSeed, state, events), audit };
 }
 
 // ── summary ────────────────────────────────────────────────────────────────
 
-function summarize(
-  input: SeasonInput,
+/**
+ * Summarize a season so far: standings (best first), matchups and results of
+ * the finalized weeks, the draft and the waivers. Works mid-season too, where
+ * `champion` is the current leader. Human seats are labelled `human`.
+ */
+export function summarizeSeason(
+  seats: ReadonlyArray<Seat>,
   seed: string,
   state: LeagueState,
   events: ReadonlyArray<LeagueEvent>,
-  waivers: ReadonlyMap<number, WeekSummary['waivers']>,
 ): RunSummary {
   const config = state.config!;
-  const botId = new Map(input.taverns.map((t) => [t.id, t.bot]));
-  const bot = (tavern: string): BotId => botId.get(tavern)!;
+  const labelOf = new Map(seats.map((s): [string, ManagerLabel] => [s.id, 'bot' in s.manager ? s.manager.bot : 'human']));
+  const bot = (tavern: string): ManagerLabel => labelOf.get(tavern)!;
   const order = [...state.taverns.keys()];
 
   // Matchup winners exactly as `standings` decides them: (week, home, away)
@@ -649,6 +475,20 @@ function summarize(
   }
   const champion = standings[0];
   if (champion === undefined) throw new Error('summary: no standings');
+
+  const claims = new Map<string, PayloadByType['waiver.claimed']>();
+  const waivers = new Map<number, WeekSummary['waivers']>();
+  for (const e of events) {
+    if (e.type === 'waiver.claimed') claims.set(e.payload.claim, e.payload);
+    if (e.type !== 'waiver.resolved') continue;
+    waivers.set(
+      e.payload.week,
+      e.payload.outcomes.map((o) => {
+        const p = claims.get(o.claim)!;
+        return { claim: o.claim, tavern: p.tavern, add: p.add, drop: p.drop, awarded: o.awarded, reason: o.reason };
+      }),
+    );
+  }
 
   const weeks: WeekSummary[] = [];
   for (let week = 1; week <= config.weeks; week++) {
@@ -685,7 +525,7 @@ function summarize(
     season: config.id,
     events: events.length,
     champion: { tavern: champion.tavern, bot: champion.bot },
-    taverns: input.taverns.map((t) => ({ tavern: t.id, name: t.name, bot: t.bot })),
+    taverns: seats.map((s) => ({ tavern: s.id, name: s.name, bot: bot(s.id) })),
     standings,
     draft,
     weeks,

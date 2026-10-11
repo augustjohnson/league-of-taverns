@@ -221,6 +221,10 @@ textarea#ndjson-fallback { width: 100%; height: 160px; font: 11px var(--font-num
 .slot.empty { border-style: dashed; color: var(--muted); }
 .slot .who { min-width: 0; overflow-wrap: anywhere; }
 .hint { color: var(--muted); font-size: 12.5px; }
+/* Play */
+.play-controls { border-top: 3px solid var(--brass); }
+.play-controls .yourturn { background: var(--brass-soft); border: 1px solid var(--brass); border-radius: var(--radius); padding: 6px 10px; }
+.decision { box-shadow: inset 3px 0 0 var(--brass); }
 footer { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
 </style>
 
@@ -245,6 +249,7 @@ footer { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line)
   <div id="run-error" class="error" hidden></div>
 
   <nav class="tabs" role="tablist" id="tabs">
+    <button type="button" role="tab" data-tab="play" aria-selected="false">Play</button>
     <button type="button" role="tab" data-tab="standings" aria-selected="true">Standings</button>
     <button type="button" role="tab" data-tab="weeks" aria-selected="false">Weeks</button>
     <button type="button" role="tab" data-tab="lab" aria-selected="false">Lineup lab</button>
